@@ -78,6 +78,13 @@ struct Image
     imir_axis: u8
 end Image
 
+// `avifCropRect`: whole pixels, from the top left of the stored image.
+struct CropRect
+    x: u32
+    y: u32
+    width: u32
+    height: u32
+
 // `avifRGBImage`, whole: interleaved pixels in storage the caller chose.
 struct RGBImage
     width: u32
@@ -214,6 +221,22 @@ extern "avifImageRGBToYUV" image_rgb_to_yuv(image: *Image, rgb: *const RGBImage)
 
 extern "avifImageYUVToRGB" image_yuv_to_rgb(image: *const Image, rgb: *RGBImage) -> int
 
+// ## Colour and crop
+
+// Copies an ICC profile into `image`, which owns the copy.
+extern "avifImageSetProfileICC" image_set_profile_icc(image: *Image, icc: *const u8, size: usize) -> int
+
+// Turns a clean aperture into whole pixels, answering 0 where it is malformed, is not whole or does
+// not lie inside an image of these dimensions. `diag` then says which, and is a
+// `DIAGNOSTICS_ERROR_BUFFER_SIZE` of its own.
+//
+// **`yuv_format` only adds a refusal**: a subsampled one turns down the odd offsets that a decode to RGB
+// has no trouble with, so what to pass is `PIXEL_FORMAT_YUV444`. libavif 1.2 has the same conversion
+// without the parameter, as `avifCropRectFromCleanApertureBox`, and marks this one deprecated; this is
+// the one every libavif from 1.0 has.
+extern "avifCropRectConvertCleanApertureBox" crop_rect_convert_clean_aperture_box(
+    rect: *CropRect, clap: *const u32, width: u32, height: u32, yuv_format: int, diag: *u8) -> int
+
 // ## Encoding
 
 extern "avifEncoderCreate" encoder_create() -> *Encoder
@@ -235,6 +258,7 @@ c const
     RESULT_TRUNCATED_DATA:      int = "AVIF_RESULT_TRUNCATED_DATA"
     RESULT_NOT_IMPLEMENTED:     int = "AVIF_RESULT_NOT_IMPLEMENTED"
     RESULT_OUT_OF_MEMORY:       int = "AVIF_RESULT_OUT_OF_MEMORY"
+    RESULT_REFORMAT_FAILED:     int = "AVIF_RESULT_REFORMAT_FAILED"
 
 c const
     PIXEL_FORMAT_YUV444: int = "AVIF_PIXEL_FORMAT_YUV444"
@@ -242,7 +266,8 @@ c const
     PIXEL_FORMAT_YUV420: int = "AVIF_PIXEL_FORMAT_YUV420"
     PIXEL_FORMAT_YUV400: int = "AVIF_PIXEL_FORMAT_YUV400"
 
-    RANGE_FULL: int = "AVIF_RANGE_FULL"
+    RANGE_FULL:    int = "AVIF_RANGE_FULL"
+    RANGE_LIMITED: int = "AVIF_RANGE_LIMITED"
 
     RGB_FORMAT_RGB:  int = "AVIF_RGB_FORMAT_RGB"
     RGB_FORMAT_RGBA: int = "AVIF_RGB_FORMAT_RGBA"
@@ -272,6 +297,20 @@ c const
     RWDATA_DATA:                           usize = "offsetof(avifRWData, data)"
     RWDATA_SIZE:                           usize = "offsetof(avifRWData, size)"
     SIZEOF_RWDATA:                         usize = "sizeof(avifRWData)"
+    CROPRECT_X:                            usize = "offsetof(avifCropRect, x)"
+    CROPRECT_Y:                            usize = "offsetof(avifCropRect, y)"
+    CROPRECT_WIDTH:                        usize = "offsetof(avifCropRect, width)"
+    CROPRECT_HEIGHT:                       usize = "offsetof(avifCropRect, height)"
+    SIZEOF_CROPRECT:                       usize = "sizeof(avifCropRect)"
+    CLAP_WIDTH_N:                          usize = "offsetof(avifCleanApertureBox, widthN)"
+    CLAP_WIDTH_D:                          usize = "offsetof(avifCleanApertureBox, widthD)"
+    CLAP_HEIGHT_N:                         usize = "offsetof(avifCleanApertureBox, heightN)"
+    CLAP_HEIGHT_D:                         usize = "offsetof(avifCleanApertureBox, heightD)"
+    CLAP_HORIZ_OFF_N:                      usize = "offsetof(avifCleanApertureBox, horizOffN)"
+    CLAP_HORIZ_OFF_D:                      usize = "offsetof(avifCleanApertureBox, horizOffD)"
+    CLAP_VERT_OFF_N:                       usize = "offsetof(avifCleanApertureBox, vertOffN)"
+    CLAP_VERT_OFF_D:                       usize = "offsetof(avifCleanApertureBox, vertOffD)"
+    SIZEOF_CLAP:                           usize = "sizeof(avifCleanApertureBox)"
     IMAGE_WIDTH:                           usize = "offsetof(avifImage, width)"
     IMAGE_HEIGHT:                          usize = "offsetof(avifImage, height)"
     IMAGE_DEPTH:                           usize = "offsetof(avifImage, depth)"
@@ -365,6 +404,14 @@ c const
 @assert(offsetof(RWData, data) == RWDATA_DATA, "avifRWData.data is not where this package expects it")
 @assert(offsetof(RWData, size) == RWDATA_SIZE, "avifRWData.size is not where this package expects it")
 @assert(sizeof(RWData) == SIZEOF_RWDATA, "avifRWData is not the size this package expects")
+@assert(offsetof(CropRect, x) == CROPRECT_X, "avifCropRect.x is not where this package expects it")
+@assert(offsetof(CropRect, y) == CROPRECT_Y, "avifCropRect.y is not where this package expects it")
+@assert(offsetof(CropRect, width) == CROPRECT_WIDTH, "avifCropRect.width is not where this package expects it")
+@assert(offsetof(CropRect, height) == CROPRECT_HEIGHT, "avifCropRect.height is not where this package expects it")
+@assert(sizeof(CropRect) == SIZEOF_CROPRECT, "avifCropRect is not the size this package expects")
+@assert(CLAP_WIDTH_N == 0 && CLAP_WIDTH_D == 4 && CLAP_HEIGHT_N == 8 && CLAP_HEIGHT_D == 12, "avifCleanApertureBox does not hold its size as this package expects")
+@assert(CLAP_HORIZ_OFF_N == 16 && CLAP_HORIZ_OFF_D == 20 && CLAP_VERT_OFF_N == 24 && CLAP_VERT_OFF_D == 28, "avifCleanApertureBox does not hold its offsets as this package expects")
+@assert(sizeof([8]u32) == SIZEOF_CLAP, "avifCleanApertureBox is not the size this package expects")
 @assert(offsetof(Image, width) == IMAGE_WIDTH, "avifImage.width is not where this package expects it")
 @assert(offsetof(Image, height) == IMAGE_HEIGHT, "avifImage.height is not where this package expects it")
 @assert(offsetof(Image, depth) == IMAGE_DEPTH, "avifImage.depth is not where this package expects it")

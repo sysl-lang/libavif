@@ -28,11 +28,17 @@
 //
 // **It does not rotate, mirror or crop.** An AVIF can ask its viewer for any of the three, and
 // libavif leaves them to the caller, so the pixels here are the ones stored. `Info` reports all
-// three, and `Info.display_width` and `display_height` take the rotation into account.
+// three, `Info.display_width` and `display_height` are the shape they leave, and `Image.transformed`
+// is a copy of the pixels with all three applied.
 //
 // **It does not convert colours.** Pixels come back in the image's own colour space, at eight bits a
-// channel whatever the file's depth is, and an encode labels its pixels sRGB. `Info.srgb` says
-// whether the first is already the second.
+// channel whatever the file's depth is. `Info.icc` and `Info.cicp` say what that space is, and an
+// encode takes both, so a copy can carry the colours of its original:
+//
+//     encode_rgba(img.pixels(), img.width, img.height, icc = img.info.icc,
+//                 cicp = Some(img.info.cicp.for_pixels()))?
+//
+// An encode told neither labels its pixels sRGB. `Info.srgb` says whether the pixels already are.
 //
 // **It does not read animations.** `probe` counts the frames, and a decode of a file with more than
 // one is `Error.Animated` rather than a silent first frame.
@@ -76,6 +82,9 @@ enum Error
     // An encoder setting outside its range.
     Setting(name: string, value: int, lowest: int, highest: int)
 
+    // The ICC profile handed to an encode is not one, or it describes another kind of pixel.
+    Profile(detail: string)
+
     // libavif could not allocate.
     NoMemory
 
@@ -94,6 +103,7 @@ enum Error
         Shape(needed) -> f"the pixels do not match the dimensions given — $needed%d bytes were needed"
         Setting(name, value, lowest, highest) ->
             f"a $name of $value%d is outside $lowest%d..$highest%d"
+        Profile(detail) -> f"the ICC profile cannot go with these pixels — $detail"
         NoMemory -> "libavif could not allocate the image"
         Failed(detail) -> f"libavif failed — $detail"
 end Error
@@ -148,7 +158,62 @@ enum Mirror
     // Left and right change places.
     LeftRight
 
+// What the pixels mean, as four code points from ITU-T H.273. The name is "coding-independent code
+// points", and `avifenc` writes the same thing as `--cicp 1/13/6`.
+//
+// **`primaries` and `transfer` are the colour space of the RGB pixels.** 1 and 13 are sRGB, 12 and 13
+// Display P3, 9 and 16 BT.2020 with the PQ curve. **A 2 in any of the three codes is "unspecified"**, and
+// a browser takes an image that leaves its colours unspecified for sRGB.
+//
+// **`matrix` and `full_range` are only how the file stores them**: the conversion between RGB and
+// brightness and colour difference, which a decode has already undone. A file's codes may be any
+// number, H.273's reserved ones included.
+struct Cicp
+    primaries: int
+    transfer: int
+
+    // 6 is BT.601, which is what an encode uses unless it is told otherwise. 0 is no conversion at all.
+    matrix: int = 6
+
+    // Whether the stored brightness runs over the whole 0 to 255, and not 16 to 235.
+    full_range: bool = true
+
+    // sRGB, stored the way an encode stores it by default.
+    srgb() -> Cicp = Cicp(primaries = 1, transfer = 13)
+
+    // Nothing said about the colour space, stored the way an encode stores it by default. It is the
+    // label to put beside an ICC profile.
+    unspecified() -> Cicp = Cicp(primaries = 2, transfer = 2)
+
+    // **What to hand an encode of pixels that were decoded from a file with this one**: the same colour
+    // space, stored the default way. The original's matrix and range describe planes that no longer
+    // exist, and some of them cannot be written at every `Chroma`.
+    for_pixels(self) -> Cicp = Cicp(primaries = self.primaries, transfer = self.transfer)
+
+    // Whether the pixels are sRGB, by name or by saying nothing.
+    is_srgb(self) -> bool =
+        (self.primaries == 1 || self.primaries == 2) && (self.transfer == 13 || self.transfer == 2)
+end Cicp
+
+impl Display for Cicp
+    display(self, out: *Writer, fmt: FormatSpec)
+        val range = if self.full_range then "full" else "limited"
+
+        display_str(f"${self.primaries}%d/${self.transfer}%d/${self.matrix}%d $range range", out, fmt)
+    end display
+
+// A rectangle of the stored image, in whole pixels from its top left.
+struct Crop
+    x: int
+    y: int
+    width: int
+    height: int
+
 // What the container says, without decoding anything.
+//
+// **The crop, the rotation and the mirroring are applied in that order**, whatever order the file lists
+// them in: MIAF (ISO/IEC 23000-22, 7.3.6.7), which AVIF is built on, allows no other. `transformed` does
+// it. So `crop` is measured on the stored image, and `mirror` acts on the image already turned.
 struct Info
     // The stored image, and the shape a decode answers.
     width: int
@@ -165,20 +230,34 @@ struct Info
     // How many frames there are. More than one is an animation, which a decode refuses.
     frames: int
 
-    // The rotation the viewer is asked for, in quarter turns **anticlockwise**, 0 to 3. The mirroring
-    // comes after it.
+    // The part of the image a viewer is asked to show, or `None` for all of it. It always lies inside the
+    // image and is never empty: a file whose crop is anything else, or falls between pixels, is
+    // `Error.Corrupt`.
+    crop: Option[Crop]
+
+    // The rotation the viewer is asked for, in quarter turns **anticlockwise**, 0 to 3.
     quarter_turns: int
     mirror: Mirror
 
-    // Whether the viewer is asked to show only part of the image. The crop comes before the rotation.
-    cropped: bool
+    // The embedded ICC profile, byte for byte, or empty where there is none. It is a copy, so it outlives
+    // the file. **Nothing has checked it**: it is whatever the file held.
+    //
+    // **Where there is one it says what the colours are, and `cicp.primaries` and `cicp.transfer` are to be
+    // ignored.**
+    icc: []const u8
 
-    // Whether the file carries an ICC profile. Where it does, the profile is what defines the colours.
-    has_icc: bool
+    // The colour codes, from the container or, where it has none, from the AV1 image itself.
+    cicp: Cicp
+
+    // Whether the file carries an ICC profile.
+    has_icc -> bool = self.icc.len > 0
+
+    // Whether the viewer is asked to show only part of the image.
+    cropped -> bool = self.crop.is_some()
 
     // Whether the pixels are sRGB as far as the file says: no ICC profile, and colour codes that name
     // sRGB or name nothing.
-    srgb: bool
+    srgb -> bool = !self.has_icc && self.cicp.is_srgb()
 
     // How many bytes `decode_rgba` will produce for this image.
     rgba_len(self) -> usize = usize(self.width) * usize(self.height) * 4
@@ -186,11 +265,16 @@ struct Info
     // How many bytes `decode_rgb` will produce for this image.
     rgb_len(self) -> usize = usize(self.width) * usize(self.height) * 3
 
-    // The width and the height a viewer shows once it has applied the rotation. A crop is not taken
-    // into account.
-    display_width(self) -> int = if self.quarter_turns % 2 == 1 then self.height else self.width
+    // The part shown: the crop, or the whole image.
+    private[libavif] shown(self) -> Crop = self.crop.unwrap_or(Crop(0, 0, self.width, self.height))
 
-    display_height(self) -> int = if self.quarter_turns % 2 == 1 then self.width else self.height
+    // The width and the height a viewer shows, which are the ones `transformed` answers: those of the
+    // crop, exchanged where the rotation is a quarter turn or three.
+    display_width(self) -> int =
+        if self.quarter_turns % 2 == 1 then self.shown().height else self.shown().width
+
+    display_height(self) -> int =
+        if self.quarter_turns % 2 == 1 then self.shown().width else self.shown().height
 end Info
 
 impl Display for Info
@@ -217,14 +301,20 @@ max_pixels() -> int = c.DEFAULT_IMAGE_SIZE_LIMIT
 // libavif's account of a failure: the result's meaning, then the diagnostic where there is one.
 private account(result: int, diag: []const u8) -> string
     val meaning = from_cstring(c.result_to_string(result)).unwrap_or("unknown result")
+    val detail = written(diag)
 
+    if detail.len == 0 then meaning else f"$meaning: $detail"
+end account
+
+// The sentence in a diagnostic buffer, which is empty where libavif wrote none.
+private written(diag: []const u8) -> string
     var n = 0usize
 
     while n < diag.len && diag[n] != 0
         n += 1
 
-    if n == 0 then meaning else f"$meaning: ${from_utf8_lossy(diag[0..<n])}"
-end account
+    from_utf8_lossy(diag[0..<n])
+end written
 
 // What a failed call means here, whichever half of the library made it.
 private fault(result: int, diag: []const u8) -> Error =
@@ -320,20 +410,36 @@ struct Reader
     // libavif's account of what `result` means for this file.
     private fault(self, result: int) -> Error = read_fault(result, self.raw.diag[..], self.data)
 
+    // The crop in whole pixels, by libavif's own conversion.
+    //
+    // libavif has already refused a still image whose crop does not convert. It does not look at an
+    // animation's, so this is where that one is refused.
+    private crop(self) -> Result[Option[Crop], Error]
+        val image = self.raw.image
+
+        if (image.transform_flags & c.TRANSFORM_CLAP) == 0 then return Ok(None)
+
+        var rect = c.CropRect(0, 0, 0, 0)
+
+        if c.crop_rect_convert_clean_aperture_box(&rect, as_ptr(image.clap[..]), image.width, image.height,
+                c.PIXEL_FORMAT_YUV444, as_mut_ptr(self.raw.diag[..])) == 0 then
+            return Err(Corrupt(f"the crop is not one: ${written(self.raw.diag[..])}"))
+
+        Ok(Some(Crop(int(rect.x), int(rect.y), int(rect.width), int(rect.height))))
+    end crop
+
     // What the container said.
     private info(self) -> Result[Info, Error]
         val image = self.raw.image
         val flags = image.transform_flags
-        val has_icc = image.icc.size > 0
 
         val chroma = chroma_of(image.yuv_format).ok_or(Corrupt("the image has no colour planes"))?
 
-        // An unspecified code is 2, and a viewer reads it as sRGB. BT.709 is sRGB's own primaries.
-        val srgb = !has_icc &&
-            (image.color_primaries == c.COLOR_PRIMARIES_SRGB ||
-                image.color_primaries == c.COLOR_PRIMARIES_UNSPECIFIED) &&
-            (image.transfer_characteristics == c.TRANSFER_CHARACTERISTICS_SRGB ||
-                image.transfer_characteristics == c.TRANSFER_CHARACTERISTICS_UNSPECIFIED)
+        // The profile is no longer than the file it was read from, so a copy is safe to make.
+        var icc: []u8 = [0; image.icc.size]
+
+        for i in 0..<icc.len
+            icc[i] = image.icc.data[i]
 
         Ok(Info(
             width = int(image.width),
@@ -342,13 +448,17 @@ struct Reader
             chroma = chroma,
             has_alpha = self.raw.alpha_present != 0,
             frames = self.raw.image_count,
+            crop = self.crop()?,
             quarter_turns = if (flags & c.TRANSFORM_IROT) != 0 then int(image.irot_angle) else 0,
             mirror = if (flags & c.TRANSFORM_IMIR) == 0 then Unmirrored
                 elif image.imir_axis == 0 then TopBottom
                 else LeftRight,
-            cropped = (flags & c.TRANSFORM_CLAP) != 0,
-            has_icc = has_icc,
-            srgb = srgb))
+            icc = icc,
+            cicp = Cicp(
+                primaries = int(image.color_primaries),
+                transfer = int(image.transfer_characteristics),
+                matrix = int(image.matrix_coefficients),
+                full_range = image.yuv_range == c.RANGE_FULL)))
     end info
 
     // Decodes the image into the decoder's planes and points `rgb` at its shape, eight bits a
@@ -357,7 +467,7 @@ struct Reader
     // **The shape is read after the decode**, because libavif documents that decoding may change what
     // the container said, and the pixels are written to the shape it has then.
     private decode(self, format: int, rgb: *c.RGBImage) -> Result[Info, Error]
-        if self.info()?.frames > 1 then return Err(Animated)
+        if self.raw.image_count > 1 then return Err(Animated)
 
         val status = c.decoder_next_image(self.raw)
 
@@ -424,12 +534,20 @@ struct Image
     // 4 from `decode_rgba` and 3 from `decode_rgb`. There is no other value.
     channels: int
 
+    // Everything else the file said: the colours, and what is still to be done to the pixels.
+    info: Info
+
     // The pixels in scan order. **A view into libavif's storage**, so it lives exactly as long as
     // this handle — a caller keeping the bytes past that has to copy them.
     pixels(self) -> []const u8 = self.raw.pixels[0..<self.len()]
 
     // How many bytes the pixels occupy.
     len(self) -> usize = usize(self.width) * usize(self.height) * usize(self.channels)
+
+    // A copy of the pixels as a viewer shows them, with the file's crop, rotation and mirroring applied
+    // in the order the format gives them.
+    transformed(self) -> Result[Picture, Error] =
+        transformed(self.pixels(), self.info, self.channels)
 end Image
 
 impl Drop for Image
@@ -450,7 +568,7 @@ private decode(data: []const u8, format: int, channels: int) -> Result[&Image, E
 
     if allocated != c.RESULT_OK then return Err(reader.fault(allocated))
 
-    val image = Image(rgb, info.width, info.height, channels)
+    val image = Image(rgb, info.width, info.height, channels, info)
 
     // `Image` promises packed rows, and the row length is libavif's to choose.
     if usize(rgb.row_bytes) != usize(info.width) * usize(channels) then
@@ -511,6 +629,87 @@ decode_rgba_into(data: []const u8, dst: []u8, stride: int = 0) -> Result[Info, E
 decode_rgb_into(data: []const u8, dst: []u8, stride: int = 0) -> Result[Info, Error] =
     decode_into(data, dst, stride, c.RGB_FORMAT_RGB, 3)
 
+// ## The picture a viewer shows
+
+// Pixels with the crop, the rotation and the mirroring already applied. The rows are packed, and the
+// storage is this program's and not libavif's.
+struct Picture
+    private data: []u8
+
+    width: int
+    height: int
+
+    // As many as the pixels had going in, 3 or 4.
+    channels: int
+
+    pixels(self) -> []const u8 = self.data
+
+    // How many bytes the pixels occupy.
+    len(self) -> usize = self.data.len
+end Picture
+
+// Applies what `info` asks of a viewer to the pixels decoded with it: **the crop, then the rotation,
+// then the mirroring**, which is the only order the format allows. The answer is `info.display_width()`
+// by `info.display_height()`, and is a copy even where the file asks for nothing.
+//
+// `pixels` are the ones a decode answered, `info.width` by `info.height`, at 3 or 4 `channels`. This is for
+// a slice that `decode_rgba_into` or `decode_rgb_into` filled; an `Image` has a method of the same name.
+// `stride` is the distance in bytes between one row of `pixels` and the next, and 0 means they are packed.
+transformed(pixels: []const u8, info: Info, channels: int, stride: int = 0) -> Result[Picture, Error]
+    sized(info.width, info.height)?
+    within("channel count", channels, 3, 4)?
+    within("number of quarter turns", info.quarter_turns, 0, 3)?
+
+    val row = i64(fits(pixels, info.width, info.height, channels, stride)?)
+    val crop = info.shown()
+
+    if crop.x < 0 || crop.y < 0 || crop.width < 1 || crop.height < 1 ||
+            i64(crop.x) + i64(crop.width) > i64(info.width) ||
+            i64(crop.y) + i64(crop.height) > i64(info.height) then
+        return Err(Corrupt("the crop does not lie inside the image"))
+
+    val width = info.display_width()
+    val height = info.display_height()
+    val right = crop.width - 1
+    val bottom = crop.height - 1
+
+    // Which stored pixel, counted inside the crop, is shown at `x`, `y`: the mirroring is undone first and
+    // the rotation after it.
+    source(x: int, y: int) -> i64
+        val u = if info.mirror == LeftRight then width - 1 - x else x
+        val v = if info.mirror == TopBottom then height - 1 - y else y
+
+        val (across, down) = info.quarter_turns match
+            0 -> (u, v)
+            1 -> (right - v, u)
+            2 -> (right - u, bottom - v)
+            _ -> (v, bottom - u)
+
+        i64(crop.y + down) * row + i64(crop.x + across) * i64(channels)
+    end source
+
+    // Each step along a row shown moves the same distance through the storage, and so does each step down.
+    val first = source(0, 0)
+    val along = source(1, 0) - first
+    val down = source(0, 1) - first
+    val n = usize(channels)
+
+    var data: []u8 = [0; usize(width) * usize(height) * n]
+    var to = 0usize
+
+    for y in 0..<height
+        var from = first + i64(y) * down
+
+        for _ in 0..<width
+            for k in 0..<n
+                data[to + k] = pixels[usize(from) + k]
+
+            to += n
+            from += along
+
+    Ok(Picture(data, width, height, channels))
+end transformed
+
 // ## Writing
 
 // An encoded AVIF file, owned by libavif until this handle goes.
@@ -562,14 +761,47 @@ private sized(width: int, height: int) -> Result[unit, Error] =
 private within(name: string, value: int, lowest: int, highest: int) -> Result[unit, Error] =
     if value < lowest || value > highest then Err(Setting(name, value, lowest, highest)) else Ok(())
 
+// Checks that a profile is one, and is for the kind of pixel being written.
+//
+// **Only the header is read**, which is enough to catch bytes that were never a profile and one that
+// was cut short. A reader handed a profile for another number of channels has no use for it: grey is
+// what `Yuv400` stores and RGB what the others do.
+private profiled(icc: []const u8, chroma: Chroma) -> Result[unit, Error]
+    if icc.len < 132 then return Err(Profile(f"it is ${icc.len}%d bytes, and the header alone is 132"))
+    if icc[36..<40] != "acsp".bytes then return Err(Profile("it does not carry the ICC signature"))
+
+    val claimed = big_endian(icc, 0, 4)
+
+    if claimed < 132 || claimed > u64(icc.len) then
+        return Err(Profile(f"it says it is $claimed%d bytes long and is ${icc.len}%d"))
+
+    val space = from_utf8_lossy(icc[16..<20])
+    val wanted = if chroma == Yuv400 then "GRAY" else "RGB "
+
+    if space != wanted then
+        return Err(Profile(f"it is for $space pixels, and $chroma stores ${wanted.trim()}"))
+
+    Ok(())
+end profiled
+
 private encode(pixels: []const u8, width: int, height: int, format: int, channels: int,
                quality: int, alpha_quality: int, speed: int, chroma: Chroma, threads: int,
-               stride: int) -> Result[&Encoded, Error]
+               stride: int, icc: []const u8, cicp: Option[Cicp]) -> Result[&Encoded, Error]
     sized(width, height)?
     within("quality", quality, 0, 100)?
     within("alpha quality", alpha_quality, 0, 100)?
     within("speed", speed, 0, 10)?
     within("thread count", threads, 1, 64)?
+
+    // What the profile says is not repeated as codes that might contradict it.
+    val codes = cicp.unwrap_or(if icc.len > 0 then Cicp.unspecified() else Cicp.srgb())
+
+    // AV1 has eight bits for each.
+    within("primaries code", codes.primaries, 0, 255)?
+    within("transfer code", codes.transfer, 0, 255)?
+    within("matrix code", codes.matrix, 0, 255)?
+
+    if icc.len > 0 then profiled(icc, chroma)?
 
     val row = fits(pixels, width, height, channels, stride)?
 
@@ -579,10 +811,15 @@ private encode(pixels: []const u8, width: int, height: int, format: int, channel
 
     defer c.image_destroy(image)
 
-    image.yuv_range = c.RANGE_FULL
-    image.color_primaries = c.COLOR_PRIMARIES_SRGB
-    image.transfer_characteristics = c.TRANSFER_CHARACTERISTICS_SRGB
-    image.matrix_coefficients = c.MATRIX_COEFFICIENTS_BT601
+    image.yuv_range = if codes.full_range then c.RANGE_FULL else c.RANGE_LIMITED
+    image.color_primaries = u16(codes.primaries)
+    image.transfer_characteristics = u16(codes.transfer)
+    image.matrix_coefficients = u16(codes.matrix)
+
+    if icc.len > 0
+        val kept = c.image_set_profile_icc(image, as_ptr(icc), icc.len)
+
+        if kept != c.RESULT_OK then return Err(fault(kept, []))
 
     var rgb = blank()
 
@@ -595,6 +832,9 @@ private encode(pixels: []const u8, width: int, height: int, format: int, channel
     rgb.pixels = ptr_cast(usize(as_ptr(pixels)))
 
     val converted = c.image_rgb_to_yuv(image, &rgb)
+
+    if converted == c.RESULT_REFORMAT_FAILED || converted == c.RESULT_NOT_IMPLEMENTED then
+        return Err(Unsupported(f"it has no conversion from eight-bit RGB to $chroma for colours of $codes"))
 
     if converted != c.RESULT_OK then return Err(fault(converted, []))
 
@@ -635,13 +875,28 @@ end encode
 // row of the input and the next; 0 means the rows are packed.
 //
 // **An image whose every alpha is 255 is written without an alpha channel**, and decodes the same.
+//
+// ## Saying what the colours are
+//
+// `icc` is an ICC profile to embed, byte for byte, and `cicp` the colour codes to write. Neither changes
+// the pixels: they are a label. **With neither, the pixels are labelled sRGB**, which is what a browser
+// takes an unlabelled image for. With a profile alone the codes say "unspecified", since the
+// profile is the answer; with both, both are written and **a reader goes by the profile**.
+//
+// For a copy of an image, pass `info.icc` and `Some(info.cicp.for_pixels())`. A profile for grey pixels goes
+// only with `Yuv400` and one for RGB only with the others, and anything else is `Error.Profile`.
+//
+// `cicp.matrix` and `cicp.full_range` choose how the pixels are stored. **A `matrix` of 0 at a `quality` of
+// 100 and `Yuv444` is lossless.**
 encode_rgba(pixels: []const u8, width: int, height: int, quality: int = 60,
             alpha_quality: int = 100, speed: int = 6, chroma: Chroma = Yuv444, threads: int = 1,
-            stride: int = 0) -> Result[&Encoded, Error] =
+            stride: int = 0, icc: []const u8 = [], cicp: Option[Cicp] = None) -> Result[&Encoded, Error] =
     encode(pixels, width, height, c.RGB_FORMAT_RGBA, 4, quality, alpha_quality, speed, chroma,
-        threads, stride)
+        threads, stride, icc, cicp)
 
 // The same for three-channel pixels, R, G, B.
 encode_rgb(pixels: []const u8, width: int, height: int, quality: int = 60, speed: int = 6,
-           chroma: Chroma = Yuv444, threads: int = 1, stride: int = 0) -> Result[&Encoded, Error] =
-    encode(pixels, width, height, c.RGB_FORMAT_RGB, 3, quality, 100, speed, chroma, threads, stride)
+           chroma: Chroma = Yuv444, threads: int = 1, stride: int = 0, icc: []const u8 = [],
+           cicp: Option[Cicp] = None) -> Result[&Encoded, Error] =
+    encode(pixels, width, height, c.RGB_FORMAT_RGB, 3, quality, 100, speed, chroma, threads, stride,
+        icc, cicp)

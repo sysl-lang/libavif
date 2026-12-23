@@ -17,7 +17,7 @@ import sysl.harness.*
 import sysl.testing.skip
 import sysl.buf.{Buf, buf}
 import sysl.fs.{read_bytes, write_bytes, remove_dir_all, exists, make_temp_dir}
-import sysl.process.{run, Status}
+import sysl.process.{run, capture, Status}
 import sysl.slices.{as_ptr, as_mut_ptr}
 
 // What the fixtures need of libavif and the package does not.
@@ -25,8 +25,6 @@ extern "avifEncoderAddImage" encoder_add_image(encoder: *c.Encoder, image: *cons
                                                duration: u64, flags: u32) -> int
 
 extern "avifEncoderFinish" encoder_finish(encoder: *c.Encoder, output: *c.RWData) -> int
-
-extern "avifImageSetProfileICC" image_set_profile_icc(image: *c.Image, icc: *const u8, size: usize) -> int
 
 // -- Fixtures ----------------------------------------------------------------------------------------
 
@@ -110,31 +108,37 @@ struct Craft
     flags: u32 = 0
     angle: u8 = 0
     axis: u8 = 0
-    icc: bool = false
+    icc: []const u8 = []
     primaries: u16 = 1
+    transfer: u16 = 13
+    matrix: u16 = 6
+    limited: bool = false
+    chroma: Chroma = Yuv444
+
+    // The clean aperture as the file holds it. Four zeroes for a size stand for the middle half.
+    clap: [8]u32 = [0, 0, 0, 0, 0, 0, 0, 0]
 
 // A file with container features this package reads and does not write.
 private craft(w: int, h: int, how: Craft) -> Buf[u8]
     val px = smooth(w, h)
 
-    val image = c.image_create(u32(w), u32(h), how.depth, c.PIXEL_FORMAT_YUV444)
+    val image = c.image_create(u32(w), u32(h), how.depth, how.chroma.code())
 
     defer c.image_destroy(image)
 
     image.color_primaries = how.primaries
-    image.transfer_characteristics = c.TRANSFER_CHARACTERISTICS_SRGB
-    image.matrix_coefficients = c.MATRIX_COEFFICIENTS_BT601
+    image.transfer_characteristics = how.transfer
+    image.matrix_coefficients = how.matrix
+    image.yuv_range = if how.limited then c.RANGE_LIMITED else c.RANGE_FULL
     image.transform_flags = how.flags
     image.irot_angle = how.angle
     image.imir_axis = how.axis
 
-    // The middle half of the image, centred.
-    image.clap = [u32(w / 2), 1, u32(h / 2), 1, 0, 1, 0, 1]
+    image.clap = if how.clap[1] == 0 && how.clap[0] == 0 then [u32(w / 2), 1, u32(h / 2), 1, 0, 1, 0, 1]
+        else how.clap
 
-    if how.icc
-        val profile: [4]u8 = [1, 2, 3, 4]
-
-        assert_eq(image_set_profile_icc(image, as_ptr(profile[..]), 4), c.RESULT_OK)
+    if how.icc.len > 0
+        assert_eq(c.image_set_profile_icc(image, as_ptr(how.icc), how.icc.len), c.RESULT_OK)
 
     var rgb = c.RGBImage(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, 0)
 
@@ -170,6 +174,109 @@ private craft(w: int, h: int, how: Craft) -> Buf[u8]
     out
 end craft
 
+private u8s(text: string) -> []u8 = copy(text.bytes)
+
+// An ICC profile of this package's own making: version 2, for a display, with one gamma curve. The RGB
+// one has Display P3's primaries, adapted to D50 as the format wants; the grey one has a white point.
+//
+// It is built and not read from a file so that the bytes are nobody else's.
+private profile(space: string, gamma: int = 563) -> Buf[u8]
+    val rgb = space == "RGB "
+
+    var tags: Buf[u8] = buf()
+    var data: Buf[u8] = buf()
+
+    val names: []const string =
+        if rgb then ["desc", "cprt", "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"]
+        else ["desc", "cprt", "wtpt", "kTRC"]
+
+    val start = 128 + 4 + names.len * 12
+
+    big(&tags, int(names.len))
+
+    for name in names
+        val from = data.len()
+
+        name match
+            "desc" ->
+                // The name in ASCII, then an empty one in Unicode and an empty one for the Macintosh.
+                data.extend("desc".bytes)
+                big(&data, 0)
+                big(&data, 5)
+                data.extend("Ours".bytes)
+                data.push(0)
+
+                for _ in 0..<(8 + 3 + 67)
+                    data.push(0)
+            "cprt" ->
+                data.extend("text".bytes)
+                big(&data, 0)
+                data.extend("None".bytes)
+                data.push(0)
+            "wtpt" -> xyz(&data, 63190, 65536, 54061)
+            "rXYZ" -> xyz(&data, 33757, 15808, -69)
+            "gXYZ" -> xyz(&data, 19129, 45350, 2752)
+            "bXYZ" -> xyz(&data, 10303, 4379, 51379)
+            _ ->
+                data.extend("curv".bytes)
+                big(&data, 0)
+                big(&data, 1)
+                data.push(u8(gamma >> 8))
+                data.push(u8(gamma & 255))
+
+        tags.extend(name.bytes)
+        big(&tags, int(start + from))
+        big(&tags, int(data.len() - from))
+
+        while data.len() % 4 != 0
+            data.push(0)
+
+    var out: Buf[u8] = buf()
+
+    big(&out, int(start + data.len()))
+    big(&out, 0)
+    big(&out, 0x02400000)
+    out.extend("mntr".bytes)
+    out.extend(space.bytes)
+    out.extend("XYZ ".bytes)
+
+    for n in [2026, 1, 1, 0, 0, 0]
+        out.push(u8(n >> 8))
+        out.push(u8(n & 255))
+
+    out.extend("acsp".bytes)
+
+    // The platform, flags, device, model, attributes and intent, none of them said.
+    for _ in 0..<28
+        out.push(0)
+
+    // D50, the illuminant every profile connects through.
+    big(&out, 63190)
+    big(&out, 65536)
+    big(&out, 54061)
+
+    while out.len() < 128
+        out.push(0)
+
+    out.extend(tags.view())
+    out.extend(data.view())
+
+    out
+end profile
+
+// Four bytes, the largest first.
+private big(out: *Buf[u8], n: int)
+    for shift in [24, 16, 8, 0]
+        out.push(u8((n >> shift) & 255))
+
+// A colour in the form an ICC profile holds one, in 65536ths.
+private xyz(out: *Buf[u8], x: int, y: int, z: int)
+    out.extend("XYZ ".bytes)
+    big(out, 0)
+    big(out, x)
+    big(out, y)
+    big(out, z)
+
 // Where `what` first appears.
 private find(data: []const u8, what: string) -> usize
     val w = what.bytes
@@ -198,6 +305,7 @@ private name_of(e: Error) -> string = e match
     Dimensions(_, _) -> "Dimensions"
     Shape(_) -> "Shape"
     Setting(_, _, _, _) -> "Setting"
+    Profile(_) -> "Profile"
     NoMemory -> "NoMemory"
     Failed(_) -> "Failed"
 
@@ -471,15 +579,17 @@ transformations_are_reported()
     assert_eq(probe(craft(40, 24, Craft(flags = c.TRANSFORM_IMIR, axis = 0)).view()).unwrap().mirror, TopBottom)
     assert_eq(probe(craft(40, 24, Craft(flags = c.TRANSFORM_IMIR, axis = 1)).view()).unwrap().mirror, LeftRight)
 
-    val cut = probe(craft(40, 24, Craft(flags = c.TRANSFORM_CLAP)).view()).unwrap()
+    val file = craft(40, 24, Craft(flags = c.TRANSFORM_CLAP))
+    val cut = probe(file.view()).unwrap()
 
     assert(cut.cropped)
     assert_eq(cut.width, 40)
+    assert_eq(decode_rgba(file.view()).unwrap().width, 40)
 end transformations_are_reported
 
 @test("a file that is not sRGB says so")
 colour_is_reported()
-    val profiled = probe(craft(16, 16, Craft(icc = true)).view()).unwrap()
+    val profiled = probe(craft(16, 16, Craft(icc = u8s("junk"))).view()).unwrap()
 
     assert(profiled.has_icc)
     assert(!profiled.srgb)
@@ -488,6 +598,499 @@ colour_is_reported()
     assert(!probe(craft(16, 16, Craft(primaries = 9)).view()).unwrap().srgb)
     assert(probe(craft(16, 16, Craft(primaries = 2)).view()).unwrap().srgb)
 end colour_is_reported
+
+@test("an ICC profile comes back byte for byte from probe and from every decode")
+profile_is_reported()
+    val icc = profile("RGB ")
+    val file = craft(16, 16, Craft(icc = icc.view()))
+    val info = probe(file.view()).unwrap()
+
+    assert(info.has_icc)
+    assert_slice_eq(info.icc, icc.view())
+    assert_slice_eq(decode_rgba(file.view()).unwrap().info.icc, icc.view())
+    assert_slice_eq(decode_rgb(file.view()).unwrap().info.icc, icc.view())
+
+    var dst: []u8 = [0; 16 * 16 * 4]
+
+    assert_slice_eq(decode_rgba_into(file.view(), dst).unwrap().icc, icc.view())
+
+    // The codes beside it say sRGB, and the profile is the one that counts.
+    assert_eq(f"${info.cicp}", "1/13/6 full range")
+    assert(info.cicp.is_srgb())
+    assert(!info.srgb)
+
+    // What a file holds is reported as it stands, profile or not.
+    assert_slice_eq(probe(craft(16, 16, Craft(icc = u8s("junk"))).view()).unwrap().icc, "junk".bytes)
+
+    val plain = probe(craft(16, 16, Craft()).view()).unwrap()
+
+    assert(!plain.has_icc)
+    assert_eq(plain.icc.len, 0)
+end profile_is_reported
+
+private shows(info: Info, primaries: int, transfer: int, matrix: int, full: bool)
+    assert_eq(info.cicp.primaries, primaries)
+    assert_eq(info.cicp.transfer, transfer)
+    assert_eq(info.cicp.matrix, matrix)
+    assert_eq(info.cicp.full_range, full)
+
+@test("the four colour codes are reported, from the container or else from the image")
+codes_are_reported()
+    val how = Craft(primaries = 9, transfer = 16, matrix = 1, limited = true)
+    val file = craft(16, 16, how)
+
+    shows(probe(file.view()).unwrap(), 9, 16, 1, false)
+    shows(decode_rgba(file.view()).unwrap().info, 9, 16, 1, false)
+
+    // With the container's box renamed to something nobody knows, the AV1 image has its own copy.
+    val bare = copy(file.view())
+
+    bare[find(bare, "nclx")] = u8('x')
+
+    shows(probe(bare).unwrap(), 9, 16, 1, false)
+    shows(decode_rgba(bare).unwrap().info, 9, 16, 1, false)
+
+    // Where the two disagree the container wins, and it can say what no standard defines.
+    val odd = copy(file.view())
+    val at = find(odd, "nclx") + 4
+
+    for (k, b) in [(0, 0xFFu8), (1, 0xFEu8), (2, 0x01u8), (3, 0x02u8)]
+        odd[at + usize(k)] = b
+
+    shows(probe(odd).unwrap(), 65534, 258, 1, false)
+    shows(decode_rgba(odd).unwrap().info, 65534, 258, 1, false)
+    assert(!probe(odd).unwrap().srgb)
+end codes_are_reported
+
+@test("sRGB is a matter of the primaries and the curve, and not of how the planes are stored")
+srgb_by_code()
+    for (primaries, transfer, matrix, full, srgb) in [(1, 13, 6, true, true), (1, 13, 0, true, true),
+            (1, 13, 1, false, true), (2, 2, 2, true, true), (1, 2, 6, true, true), (2, 13, 6, true, true),
+            (12, 13, 6, true, false), (1, 1, 6, true, false), (1, 16, 6, true, false), (0, 13, 6, true, false)]
+        assert_eq(Cicp(primaries, transfer, matrix, full).is_srgb(), srgb,
+            f"$primaries%d/$transfer%d/$matrix%d")
+
+// -- Crop, rotation and mirroring --------------------------------------------------------------------
+
+// A negative numerator as the file holds it.
+private minus(n: u32) -> u32 = 0u32 -% n
+
+@test("a crop is reported in whole pixels from the top left of the stored image")
+crop_is_reported()
+    // The offsets move the centre: 40 x 24 has its own at (20, 12). The last is the whole image, and the
+    // one before it falls on whole pixels only because an odd size and a half offset cancel.
+    for (clap, crop) in [
+            ([20u32, 1u32, 12u32, 1u32, 0u32, 1u32, 0u32, 1u32], Crop(10, 6, 20, 12)),
+            ([20, 1, 12, 1, minus(10), 1, 6, 1], Crop(0, 12, 20, 12)),
+            ([20, 1, 12, 1, 10, 1, minus(6), 1], Crop(20, 0, 20, 12)),
+            ([20, 2, 36, 3, 7, 1, 0, 9], Crop(22, 6, 10, 12)),
+            ([5, 1, 3, 1, 1, 2, 3, 2], Crop(18, 12, 5, 3)),
+            ([40, 1, 24, 1, 0, 1, 0, 1], Crop(0, 0, 40, 24))]
+        val file = craft(40, 24, Craft(flags = c.TRANSFORM_CLAP, clap = clap))
+
+        for info in [probe(file.view()).unwrap(), decode_rgba(file.view()).unwrap().info]
+            assert(info.cropped)
+
+            val got = info.crop.unwrap()
+
+            assert_eq(got.x, crop.x)
+            assert_eq(got.y, crop.y)
+            assert_eq(got.width, crop.width)
+            assert_eq(got.height, crop.height)
+            assert_eq(info.width, 40)
+            assert_eq(info.display_width(), crop.width)
+            assert_eq(info.display_height(), crop.height)
+
+    assert(probe(craft(40, 24, Craft()).view()).unwrap().crop.is_none())
+end crop_is_reported
+
+// An animation whose track asks for a crop.
+//
+// libavif 1.4.2 reads such a file and crashes writing one, so this writes an animation with a profile of
+// 28 bytes, whose box is then exactly the size of a clean aperture's, and turns the one into the other. The
+// first such box belongs to the still image beside the track and the last to the track.
+private moving_crop(clap: [8]u32) -> []u8
+    var filler: []u8 = [0x5A; 28]
+
+    val file = copy(craft(40, 24, Craft(frames = 2, icc = filler)).view())
+
+    var at = 0usize
+
+    for i in 0..<file.len - 8
+        if file[i..<i + 8] == "colrprof".bytes then at = i
+
+    assert(at > 0, "the animation has no profile in it")
+
+    for k in 0..<4
+        file[at + usize(k)] = "clap".bytes[k]
+
+    for i in 0..<8
+        for k in 0..<4
+            file[at + 4 + usize(i * 4 + k)] = u8((clap[i] >> u32(24 - 8 * k)) & 255)
+
+    file
+end moving_crop
+
+@test("a crop that is not whole, not inside the image or not a rectangle is refused, and says which")
+bad_crops_are_refused()
+    for (clap, word) in [
+            ([41u32, 2u32, 12u32, 1u32, 0u32, 1u32, 0u32, 1u32], "width 41/2 is not an integer"),
+            ([20, 1, 25, 2, 0, 1, 0, 1], "height 25/2 is not an integer"),
+            ([20, 1, 12, 1, 1, 2, 0, 1], "X offset"),
+            ([20, 1, 12, 1, 0, 1, 1, 3], "Y offset"),
+            ([21, 1, 12, 1, 0, 1, 0, 1], "X offset"),
+            ([20, 1, 12, 1, 11, 1, 0, 1], "bounds"),
+            ([20, 1, 12, 1, minus(11), 1, 0, 1], "not positive"),
+            ([42, 1, 12, 1, 1, 1, 0, 1], "bounds"),
+            ([0, 1, 12, 1, 0, 1, 0, 1], "nonzero"),
+            ([minus(20), 1, 12, 1, 0, 1, 0, 1], "negative"),
+            ([20, 1, 12, 1, 0, 0, 0, 1], "denominator"),
+            ([20, minus(1), 12, 1, 0, 1, 0, 1], "denominator"),
+            ([20, 1, 12, 1, 0x7FFFFFFF, 1, 0, 1], "")]
+        val still = craft(40, 24, Craft(flags = c.TRANSFORM_CLAP, clap = clap))
+
+        // An animation's crop is one libavif reads and does not check.
+        val moving = moving_crop(clap)
+
+        var dst: []u8 = [0; 40 * 24 * 4]
+
+        for e in [probe(still.view()).unwrap_err(), decode_rgba(still.view()).unwrap_err(),
+                decode_rgba_into(still.view(), dst).unwrap_err(), probe(moving).unwrap_err()]
+            e match
+                Corrupt(detail) -> assert(detail.contains(word), f"'$detail' does not say '$word'")
+                other -> panic(f"expected Corrupt and got $other")
+    // And a sound one is reported, so it is the crop that was refused above and not the fixture.
+    val info = probe(moving_crop([20, 1, 12, 1, 10, 1, minus(6), 1])).unwrap()
+
+    assert_eq(info.frames, 2)
+    assert_eq(info.crop.unwrap().x, 20)
+    assert_eq(info.crop.unwrap().y, 0)
+end bad_crops_are_refused
+
+// The three transformations one at a time, each as the standard words it, for `transformed` to be held
+// against. Every one makes an image of its own.
+private crop_of(px: []const u8, w: int, crop: Crop, n: int) -> []u8
+    var out: []u8 = [0; usize(crop.width * crop.height * n)]
+
+    for y in 0..<crop.height
+        for x in 0..<crop.width
+            for k in 0..<n
+                out[(y * crop.width + x) * n + k] = px[((crop.y + y) * w + crop.x + x) * n + k]
+
+    out
+end crop_of
+
+// One quarter turn anticlockwise: what was the top right corner becomes the top left.
+private quarter_of(px: []const u8, w: int, h: int, n: int) -> []u8
+    var out: []u8 = [0; px.len]
+
+    for y in 0..<h
+        for x in 0..<w
+            for k in 0..<n
+                out[((w - 1 - x) * h + y) * n + k] = px[(y * w + x) * n + k]
+
+    out
+end quarter_of
+
+private mirror_of(px: []const u8, w: int, h: int, n: int, mirror: Mirror) -> []u8
+    var out: []u8 = [0; px.len]
+
+    for y in 0..<h
+        for x in 0..<w
+            val (tx, ty) = mirror match
+                Unmirrored -> (x, y)
+                TopBottom -> (x, h - 1 - y)
+                LeftRight -> (w - 1 - x, y)
+
+            for k in 0..<n
+                out[(ty * w + tx) * n + k] = px[(y * w + x) * n + k]
+
+    out
+end mirror_of
+
+private asking(w: int, h: int, crop: Option[Crop], turns: int, mirror: Mirror) -> Info =
+    Info(width = w, height = h, depth = 8, chroma = Yuv444, has_alpha = false, frames = 1, crop = crop,
+        quarter_turns = turns, mirror = mirror, icc = [], cicp = Cicp.srgb())
+
+@test("transformed crops, then rotates, then mirrors, on an example small enough to read")
+transformed_by_hand()
+    // a b c d
+    // e f g h
+    // i j k l
+    val px = "aaabbbcccdddeeefffggghhhiiijjjkkklll".bytes
+
+    // The crop keeps b c / f g / j k, a quarter turn anticlockwise makes that c g k / b f j, and
+    // exchanging left and right makes k g c / j f b.
+    val info = asking(4, 3, Some(Crop(1, 0, 2, 3)), 1, LeftRight)
+    val out = transformed(px, info, 3).unwrap()
+
+    assert_eq(out.width, 3)
+    assert_eq(out.height, 2)
+    assert_eq(out.channels, 3)
+    assert_slice_eq(out.pixels(), "kkkgggcccjjjfffbbb".bytes)
+end transformed_by_hand
+
+@test("transformed is the three steps in order, for every combination of them")
+transformed_agrees_with_the_steps()
+    val w = 13
+    val h = 9
+    val rgba = detail(w, h)
+
+    for n in [3, 4]
+        val packed = if n == 4 then rgba else three(rgba)
+
+        // The same pixels with rubbish between the rows.
+        val row = w * n + 7
+
+        var spaced: []u8 = [0xA5; row * h]
+
+        for y in 0..<h
+            for x in 0..<(w * n)
+                spaced[y * row + x] = packed[y * w * n + x]
+
+        for crop in [None, Some(Crop(2, 1, 8, 5)), Some(Crop(12, 8, 1, 1)), Some(Crop(0, 0, 13, 1)),
+                Some(Crop(5, 0, 1, 9))]
+            for turns in 0..<4
+                for mirror in [Unmirrored, TopBottom, LeftRight]
+                    val shown = crop.unwrap_or(Crop(0, 0, w, h))
+
+                    var want = crop_of(packed, w, shown, n)
+                    var ww = shown.width
+                    var wh = shown.height
+
+                    for _ in 0..<turns
+                        want = quarter_of(want, ww, wh, n)
+
+                        val was = ww
+
+                        ww = wh
+                        wh = was
+
+                    want = mirror_of(want, ww, wh, n, mirror)
+
+                    val info = asking(w, h, crop, turns, mirror)
+                    val got = transformed(packed, info, n).unwrap()
+
+                    assert_eq(got.width, ww)
+                    assert_eq(got.height, wh)
+                    assert_eq(got.channels, n)
+                    assert_eq(got.width, info.display_width())
+                    assert_eq(got.height, info.display_height())
+                    assert_eq(got.len(), want.len)
+                    assert_slice_eq(got.pixels(), want)
+                    assert_slice_eq(transformed(spaced, info, n, stride = row).unwrap().pixels(), want)
+end transformed_agrees_with_the_steps
+
+@test("transformed refuses pixels and an Info that cannot belong together")
+transformed_checks_its_arguments()
+    val px = smooth(8, 6)
+    val whole = asking(8, 6, None, 1, LeftRight)
+
+    assert(transformed(px, whole, 4).is_ok())
+    assert_eq(name_of(transformed(px[0..<px.len - 1], whole, 4).unwrap_err()), "Shape")
+    assert_eq(name_of(transformed(px, whole, 4, stride = 31).unwrap_err()), "Shape")
+    assert_eq(name_of(transformed(px, whole, 4, stride = 33).unwrap_err()), "Shape")
+
+    for n in [-1, 0, 2, 5]
+        assert_eq(name_of(transformed(px, whole, n).unwrap_err()), "Setting")
+
+    for turns in [-1, 4]
+        assert_eq(name_of(transformed(px, asking(8, 6, None, turns, Unmirrored), 4).unwrap_err()), "Setting")
+
+    for (w, h) in [(0, 6), (8, -6), (2147483647, 2147483647)]
+        assert_eq(name_of(transformed(px, asking(w, h, None, 0, Unmirrored), 4).unwrap_err()), "Dimensions")
+
+    for crop in [Crop(-1, 0, 4, 4), Crop(0, -1, 4, 4), Crop(0, 0, 0, 4), Crop(0, 0, 4, 0), Crop(5, 0, 4, 4),
+            Crop(0, 3, 4, 4), Crop(2147483647, 0, 2147483647, 1), Crop(0, 2147483647, 1, 2147483647)]
+        assert_eq(name_of(transformed(px, asking(8, 6, Some(crop), 0, Unmirrored), 4).unwrap_err()), "Corrupt")
+end transformed_checks_its_arguments
+
+@test("a decoded image transforms by what its own file asks, at an odd crop of a 4:2:0 image too")
+image_transforms_itself()
+    val file = craft(40, 24, Craft(flags = c.TRANSFORM_CLAP | c.TRANSFORM_IROT | c.TRANSFORM_IMIR,
+        angle = 3, axis = 0, chroma = Yuv420, clap = [15, 1, 9, 1, 1, 2, minus(1), 2]))
+
+    val image = decode_rgba(file.view()).unwrap()
+    val shown = image.transformed().unwrap()
+    val crop = image.info.crop.unwrap()
+
+    assert_eq(crop.x, 13)
+    assert_eq(crop.y, 7)
+    assert_eq(shown.width, 9)
+    assert_eq(shown.height, 15)
+    assert_eq(shown.len(), 9 * 15 * 4)
+
+    val cut = crop_of(image.pixels(), 40, crop, 4)
+    val turned = quarter_of(quarter_of(quarter_of(cut, 15, 9, 4), 9, 15, 4), 15, 9, 4)
+
+    assert_slice_eq(shown.pixels(), mirror_of(turned, 9, 15, 4, TopBottom))
+
+    // And from three channels in a slice of the caller's own.
+    var dst: []u8 = [0; 40 * 24 * 3]
+
+    val info = decode_rgb_into(file.view(), dst).unwrap()
+
+    assert_slice_eq(transformed(dst, info, 3).unwrap().pixels(),
+        decode_rgb(file.view()).unwrap().transformed().unwrap().pixels())
+end image_transforms_itself
+
+// -- Labelling an encode -----------------------------------------------------------------------------
+
+@test("an encode writes the profile and the codes it is given, and sRGB when given neither")
+encode_labels_the_colours()
+    val src = smooth(16, 16)
+    val icc = profile("RGB ")
+
+    val neither = probe(encode_rgba(src, 16, 16, speed = 10).unwrap().bytes()).unwrap()
+
+    shows(neither, 1, 13, 6, true)
+    assert(!neither.has_icc && neither.srgb)
+    assert_eq(int(c.COLOR_PRIMARIES_SRGB), Cicp.srgb().primaries)
+    assert_eq(int(c.TRANSFER_CHARACTERISTICS_SRGB), Cicp.srgb().transfer)
+    assert_eq(int(c.MATRIX_COEFFICIENTS_BT601), Cicp.srgb().matrix)
+    assert_eq(int(c.COLOR_PRIMARIES_UNSPECIFIED), Cicp.unspecified().primaries)
+    assert_eq(int(c.TRANSFER_CHARACTERISTICS_UNSPECIFIED), Cicp.unspecified().transfer)
+
+    // Saying sRGB is the same file as saying nothing.
+    assert_slice_eq(encode_rgba(src, 16, 16, speed = 10, cicp = Some(Cicp.srgb())).unwrap().bytes(),
+        encode_rgba(src, 16, 16, speed = 10).unwrap().bytes())
+
+    val profiled = probe(encode_rgba(src, 16, 16, speed = 10, icc = icc.view()).unwrap().bytes()).unwrap()
+
+    assert_slice_eq(profiled.icc, icc.view())
+    shows(profiled, 2, 2, 6, true)
+
+    val p3 = Cicp(primaries = 12, transfer = 13)
+    val coded = probe(encode_rgb(three(src), 16, 16, speed = 10, cicp = Some(p3)).unwrap().bytes()).unwrap()
+
+    shows(coded, 12, 13, 6, true)
+    assert(!coded.has_icc && !coded.srgb)
+
+    val both = probe(encode_rgb(three(src), 16, 16, speed = 10, icc = icc.view(),
+        cicp = Some(p3)).unwrap().bytes()).unwrap()
+
+    assert_slice_eq(both.icc, icc.view())
+    shows(both, 12, 13, 6, true)
+
+    // A slice longer than the profile says it is: what follows the profile is carried along.
+    var padded = profile("RGB ")
+
+    padded.push(0)
+    padded.push(0)
+
+    assert_slice_eq(probe(encode_rgba(src, 16, 16, speed = 10, icc = padded.view()).unwrap().bytes()).unwrap().icc,
+        padded.view())
+end encode_labels_the_colours
+
+@test("the label does not touch the pixels")
+labels_leave_the_pixels()
+    val src = smooth(32, 24)
+    val icc = profile("RGB ")
+    val plain = encode_rgba(src, 32, 24, speed = 9).unwrap()
+    val wide = encode_rgba(src, 32, 24, speed = 9, icc = icc.view(), cicp = Some(Cicp(9, 16))).unwrap()
+
+    assert_slice_eq(decode_rgba(plain.bytes()).unwrap().pixels(), decode_rgba(wide.bytes()).unwrap().pixels())
+end labels_leave_the_pixels
+
+@test("the matrix and the range reach the conversion as well as the label")
+storage_codes_are_used()
+    val src = smooth(40, 30)
+
+    for (matrix, full) in [(6, true), (6, false), (1, true), (1, false), (9, true), (0, true), (8, true), (2, true)]
+        val file = encode_rgba(src, 40, 30, quality = 95, speed = 9,
+            cicp = Some(Cicp(1, 13, matrix, full))).unwrap()
+
+        shows(probe(file.bytes()).unwrap(), 1, 13, matrix, full)
+
+        val off = worst(decode_rgba(file.bytes()).unwrap().pixels(), src)
+
+        assert(off <= 8, f"matrix $matrix%d comes back $off%d away")
+end storage_codes_are_used
+
+@test("no conversion, a quality of 100 and 4:4:4 is lossless")
+lossless_through_the_identity()
+    val src = detail(61, 47)
+    val file = encode_rgba(src, 61, 47, quality = 100, speed = 9, cicp = Some(Cicp(1, 13, matrix = 0))).unwrap()
+
+    assert_slice_eq(decode_rgba(file.bytes()).unwrap().pixels(), src)
+
+    // The same quality through the usual matrix is not, which is what makes this worth asking for.
+    assert(worst(decode_rgba(encode_rgba(src, 61, 47, quality = 100, speed = 9).unwrap().bytes()).unwrap().pixels(),
+        src) > 0)
+end lossless_through_the_identity
+
+@test("codes no file can hold and codes nothing converts are refused by name")
+bad_codes_are_refused()
+    val src = smooth(8, 8)
+
+    for n in [-1, 256]
+        assert_eq(encode_rgba(src, 8, 8, cicp = Some(Cicp(n, 13))).unwrap_err().message(),
+            f"a primaries code of $n%d is outside 0..255")
+        assert_eq(name_of(encode_rgba(src, 8, 8, cicp = Some(Cicp(1, n))).unwrap_err()), "Setting")
+        assert_eq(name_of(encode_rgb(src, 8, 8, cicp = Some(Cicp(1, 13, matrix = n))).unwrap_err()), "Setting")
+
+    // ICtCp has no conversion, and no conversion at all needs its three channels whole.
+    assert_eq(name_of(encode_rgba(src, 8, 8, cicp = Some(Cicp(9, 16, matrix = 14))).unwrap_err()), "Unsupported")
+    assert_eq(name_of(encode_rgba(src, 8, 8, chroma = Yuv420,
+        cicp = Some(Cicp(1, 13, matrix = 0))).unwrap_err()), "Unsupported")
+end bad_codes_are_refused
+
+@test("a copy carries its original's colours, however the original was stored")
+colours_survive_a_copy()
+    val icc = profile("RGB ")
+
+    for how in [Craft(primaries = 12, matrix = 0), Craft(primaries = 9, transfer = 16, matrix = 9, limited = true, depth = 10),
+            Craft(icc = icc.view(), primaries = 2, transfer = 2, matrix = 0), Craft()]
+        val image = decode_rgba(craft(16, 16, how).view()).unwrap()
+
+        val again = probe(encode_rgba(image.pixels(), 16, 16, speed = 10, chroma = Yuv420, icc = image.info.icc,
+            cicp = Some(image.info.cicp.for_pixels())).unwrap().bytes()).unwrap()
+
+        shows(again, int(how.primaries), int(how.transfer), 6, true)
+        assert_slice_eq(again.icc, how.icc)
+        assert_eq(again.srgb, image.info.srgb)
+end colours_survive_a_copy
+
+@test("a profile that is not one, or is for other pixels, is refused, and says why")
+bad_profiles_are_refused()
+    val src = smooth(8, 8)
+    val good = profile("RGB ")
+
+    for n in [1, 4, 40, 131]
+        encode_rgba(src, 8, 8, icc = good.view()[0..<n]).unwrap_err() match
+            Profile(detail) -> assert(detail.contains(f"$n%d bytes"), detail)
+            e -> panic(f"expected Profile and got $e")
+
+    assert_eq(encode_rgba(src, 8, 8, icc = good.view()[0..<good.len() - 1]).unwrap_err().message(),
+        f"the ICC profile cannot go with these pixels — it says it is ${good.len()}%d bytes long and is ${good.len() - 1}%d")
+
+    val unsigned = copy(good.view())
+
+    unsigned[36] = u8('x')
+    assert_eq(name_of(encode_rgba(src, 8, 8, icc = unsigned).unwrap_err()), "Profile")
+
+    val tiny = copy(good.view())
+
+    for k in 0..<4
+        tiny[k] = 0
+
+    assert_eq(name_of(encode_rgba(src, 8, 8, icc = tiny).unwrap_err()), "Profile")
+
+    // Grey goes with grey, RGB with colour, and four inks with neither.
+    val grey = profile("GRAY")
+    val inks = profile("CMYK")
+
+    for chroma in [Yuv444, Yuv422, Yuv420]
+        assert(encode_rgba(src, 8, 8, chroma = chroma, icc = good.view()).is_ok())
+        assert_eq(encode_rgba(src, 8, 8, chroma = chroma, icc = grey.view()).unwrap_err().message(),
+            f"the ICC profile cannot go with these pixels — it is for GRAY pixels, and $chroma stores RGB")
+
+    val kept = encode_rgba(src, 8, 8, chroma = Yuv400, icc = grey.view()).unwrap()
+
+    assert_slice_eq(probe(kept.bytes()).unwrap().icc, grey.view())
+    assert_eq(name_of(encode_rgba(src, 8, 8, chroma = Yuv400, icc = good.view()).unwrap_err()), "Profile")
+    assert_eq(name_of(encode_rgb(src, 8, 8, icc = inks.view()).unwrap_err()), "Profile")
+end bad_profiles_are_refused
 
 @test("a ten-bit and a twelve-bit file decode to eight bits")
 deeper_files_decode()
@@ -636,6 +1239,34 @@ every_byte_damaged()
     assert(refused > 100, f"only $refused%d damaged files were refused")
     assert(decode_rgba(file).is_ok(), "the fixture itself was changed")
 end every_byte_damaged
+
+@test("damage to a file with a profile, a crop, a rotation and a mirroring is refused or stays in bounds")
+every_byte_of_the_labels_damaged()
+    val icc = profile("RGB ")
+    val file = copy(craft(24, 20, Craft(flags = c.TRANSFORM_CLAP | c.TRANSFORM_IROT | c.TRANSFORM_IMIR, angle = 1,
+        axis = 1, icc = icc.view(), clap = [10, 1, 8, 1, 2, 1, minus(3), 1])).view())
+
+    var refused = 0
+    var shown = 0
+
+    for i in 0..<file.len
+        for flip in [0x01u8, 0x80u8, 0xFFu8]
+            file[i] = file[i] ^ flip
+
+            decode_rgba(file) match
+                Ok(image) ->
+                    val picture = image.transformed().unwrap()
+
+                    assert_eq(picture.len(),
+                        usize(image.info.display_width()) * usize(image.info.display_height()) * 4)
+                    assert(image.info.icc.len < file.len)
+                    shown += 1
+                Err(_) -> refused += 1
+
+            file[i] = file[i] ^ flip
+
+    assert(refused > 100 && shown > 100, f"$refused%d refused and $shown%d shown")
+end every_byte_of_the_labels_damaged
 
 // -- Into a caller's slice ---------------------------------------------------------------------------
 
@@ -790,6 +1421,101 @@ avifenc_agrees()
             f"quality $quality%d, speed $speed%d, $chroma")
         assert_eq(ours.len(), theirs.len, f"quality $quality%d, speed $speed%d, $chroma")
 end avifenc_agrees
+
+// The shown pixels as another program has them, by way of `ffmpeg` and a PNG that program wrote.
+private from_png(ffmpeg: string, dir: string, png: string) -> []u8
+    must_run(ffmpeg, ["-loglevel", "error", "-y", "-i", png, "-pix_fmt", "rgb24", "-f", "rawvideo",
+        dir + "/png.raw"])
+
+    read_bytes(dir + "/png.raw").unwrap()
+end from_png
+
+// Every combination of a crop or none, the four rotations, and the three mirrorings.
+private askings() -> Buf[Craft]
+    val clap: [8]u32 = [20, 1, 10, 1, 6, 1, minus(4), 1]
+    var out: Buf[Craft] = buf()
+
+    for crop in [0u32, c.TRANSFORM_CLAP]
+        for angle in 0u8..<4u8
+            for (mirror, axis) in [(0u32, 0u8), (c.TRANSFORM_IMIR, 0u8), (c.TRANSFORM_IMIR, 1u8)]
+                val turn = if angle == 0 then 0u32 else c.TRANSFORM_IROT
+
+                out.push(Craft(flags = crop | turn | mirror, angle = angle, axis = axis, clap = clap))
+
+    out
+end askings
+
+@test("avifdec shows the same picture that transformed answers, for every kind of request")
+avifdec_agrees_on_the_picture()
+    val avifdec = command("avifdec")
+    val ffmpeg = command("ffmpeg")
+    val dir = make_temp_dir("sysl-libavif").unwrap()
+
+    defer cleared(dir)
+
+    for how in askings().view()
+        val file = craft(48, 28, how)
+
+        write_bytes(dir + "/ours.avif", file.view()).unwrap()
+        must_run(avifdec, ["-d", "8", dir + "/ours.avif", dir + "/theirs.png"])
+
+        val ours = decode_rgb(file.view()).unwrap().transformed().unwrap()
+
+        assert_slice_eq(from_png(ffmpeg, dir, dir + "/theirs.png"), ours.pixels(),
+            f"flags ${how.flags}%d, angle ${how.angle}%d, axis ${how.axis}%d")
+end avifdec_agrees_on_the_picture
+
+@test("ImageMagick, which reads AVIF through libheif, shows the same picture and extracts the same profile")
+magick_agrees()
+    val magick = command("magick")
+    val ffmpeg = command("ffmpeg")
+    val dir = make_temp_dir("sysl-libavif").unwrap()
+
+    defer cleared(dir)
+
+    for how in askings().view()
+        val file = craft(48, 28, how)
+
+        write_bytes(dir + "/ours.avif", file.view()).unwrap()
+        must_run(magick, [dir + "/ours.avif", "-depth", "8", dir + "/theirs.png"])
+
+        val ours = decode_rgb(file.view()).unwrap().transformed().unwrap()
+        val theirs = from_png(ffmpeg, dir, dir + "/theirs.png")
+
+        assert_eq(theirs.len, ours.len(), "the pictures are of different sizes")
+
+        // The two libraries round the conversion to RGB differently, and nothing else differs.
+        val off = worst(theirs, ours.pixels())
+
+        assert(off <= 3, f"$off%d away at flags ${how.flags}%d, angle ${how.angle}%d, axis ${how.axis}%d")
+
+    val icc = profile("RGB ")
+
+    write_bytes(dir + "/p3.avif", encode_rgba(smooth(16, 16), 16, 16, icc = icc.view()).unwrap().bytes()).unwrap()
+    must_run(magick, [dir + "/p3.avif", dir + "/out.icc"])
+    assert_slice_eq(read_bytes(dir + "/out.icc").unwrap(), icc.view())
+end magick_agrees
+
+@test("ffprobe, with its own reader, reads the codes an encode was given")
+ffprobe_agrees_on_the_codes()
+    val ffprobe = command("ffprobe")
+    val dir = make_temp_dir("sysl-libavif").unwrap()
+
+    defer cleared(dir)
+
+    for (cicp, said) in [(None, "pc\nsmpte170m\niec61966-2-1\nbt709"),
+            (Some(Cicp(12, 13)), "pc\nsmpte170m\niec61966-2-1\nsmpte432"),
+            (Some(Cicp(9, 16, matrix = 1, full_range = false)), "tv\nbt709\nsmpte2084\nbt2020")]
+        write_bytes(dir + "/ours.avif",
+            encode_rgba(smooth(16, 16), 16, 16, speed = 10, cicp = cicp).unwrap().bytes()).unwrap()
+
+        // It answers in its own order: range, matrix, transfer, primaries.
+        val lines = capture(ffprobe, ["-v", "error", "-show_entries",
+            "stream=color_range,color_space,color_transfer,color_primaries", "-of", "default=nk=1:nw=1",
+            dir + "/ours.avif"]).unwrap().text
+
+        assert_eq(lines.trim(), said)
+end ffprobe_agrees_on_the_codes
 
 @test("the handles release what they hold: a thousand of them come and go")
 handles_come_and_go()
