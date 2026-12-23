@@ -15,6 +15,7 @@ module sh.sysl.libavif
 import sh.sysl.libavif.c
 import sysl.harness.*
 import sysl.testing.skip
+import sysl.text.parse_int
 import sysl.buf.{Buf, buf}
 import sysl.fs.{read_bytes, write_bytes, remove_dir_all, exists, make_temp_dir}
 import sysl.process.{run, capture, Status}
@@ -905,10 +906,51 @@ transformed_checks_its_arguments()
         assert_eq(name_of(transformed(px, asking(8, 6, Some(crop), 0, Unmirrored), 4).unwrap_err()), "Corrupt")
 end transformed_checks_its_arguments
 
-@test("a decoded image transforms by what its own file asks, at an odd crop of a 4:2:0 image too")
+// The libavif underneath as one number: 1.0.4 is 10004.
+private libavif() -> int
+    var n = 0
+
+    for part in version().split(".")[0..<3]
+        n = n * 100 + parse_int(part).unwrap()
+
+    n
+end libavif
+
+@test("an odd crop is read at every chroma layout, but where an older libavif refuses it")
+odd_crops_of_subsampled_images()
+    // Each row ends with the first libavif that takes the crop. An older one holds to an earlier edition of
+    // the format, where a crop could not begin, or before that end, between two samples of the colour.
+    for (chroma, clap, crop, since) in [
+            (Yuv444, [15u32, 1u32, 9u32, 1u32, 1u32, 2u32, minus(1), 2u32], Crop(13, 7, 15, 9), 10000),
+            (Yuv400, [15, 1, 9, 1, 1, 2, minus(1), 2], Crop(13, 7, 15, 9), 10000),
+            (Yuv422, [12, 1, 9, 1, 0, 1, minus(1), 2], Crop(14, 7, 12, 9), 10000),
+            (Yuv422, [13, 1, 8, 1, 1, 2, 0, 1], Crop(14, 8, 13, 8), 10002),
+            (Yuv420, [13, 1, 7, 1, 1, 2, minus(1), 2], Crop(14, 8, 13, 7), 10002),
+            (Yuv422, [14, 1, 8, 1, 0, 1, 0, 1], Crop(13, 8, 14, 8), 10200),
+            (Yuv420, [14, 1, 8, 1, 0, 1, 0, 1], Crop(13, 8, 14, 8), 10200),
+            (Yuv420, [12, 1, 10, 1, 0, 1, 0, 1], Crop(14, 7, 12, 10), 10200)]
+        val file = craft(40, 24, Craft(flags = c.TRANSFORM_CLAP, chroma = chroma, clap = clap))
+
+        if libavif() >= since
+            val image = decode_rgba(file.view()).unwrap()
+            val got = image.info.crop.unwrap()
+
+            assert_eq(got.x, crop.x)
+            assert_eq(got.y, crop.y)
+            assert_eq(got.width, crop.width)
+            assert_eq(got.height, crop.height)
+            assert_slice_eq(image.transformed().unwrap().pixels(), crop_of(image.pixels(), 40, crop, 4))
+        else
+            for e in [probe(file.view()).unwrap_err(), decode_rgba(file.view()).unwrap_err()]
+                e match
+                    Corrupt(detail) -> assert(detail.contains("even"), f"'$detail' does not say 'even'")
+                    other -> panic(f"expected Corrupt and got $other")
+end odd_crops_of_subsampled_images
+
+@test("a decoded image transforms by what its own file asks, at an odd crop too")
 image_transforms_itself()
     val file = craft(40, 24, Craft(flags = c.TRANSFORM_CLAP | c.TRANSFORM_IROT | c.TRANSFORM_IMIR,
-        angle = 3, axis = 0, chroma = Yuv420, clap = [15, 1, 9, 1, 1, 2, minus(1), 2]))
+        angle = 3, axis = 0, clap = [15, 1, 9, 1, 1, 2, minus(1), 2]))
 
     val image = decode_rgba(file.view()).unwrap()
     val shown = image.transformed().unwrap()

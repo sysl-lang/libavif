@@ -1,0 +1,78 @@
+name: CI
+
+# Runs the suite against the oldest libavif the package accepts, which is Ubuntu 24.04's, and against
+# the current one, which is Homebrew's.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The checksums are written here, and not read from the release, so that a tarball that was
+          # replaced is refused.
+          - name: libavif 1.0, Linux arm64
+            runner: ubuntu-24.04-arm
+            libavif: '1.0.*'
+            target: linux-arm64
+            sum: e1ede641a88e2c98662cdf29201e71442c510d03eee549c8be91766be419c6ad
+          - name: current libavif, macOS arm64
+            runner: macos-15
+            libavif: '1.*'
+            target: darwin-arm64
+            sum: 0f0b299234a3d09d7aa271a41d1fb87644c025b70dda6332194796b4038d7eb8
+    env:
+      SYSL: 0.23.0
+    steps:
+      - uses: actions/checkout@v7
+
+      # Beside libavif itself, the programs the suite checks it against.
+      - name: Install the libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang llvm pkg-config libavif-dev libavif-bin ffmpeg
+
+      - name: Install the libraries (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: brew install --quiet libavif llvm pkgconf ffmpeg imagemagick
+
+      - name: Check which libavif this is
+        env:
+          WANTED: ${{ matrix.libavif }}
+        run: |
+          found=$(pkg-config --modversion libavif)
+          echo "libavif $found"
+          case "$found" in
+            $WANTED) ;;
+            *) echo "::error::this job is for libavif $WANTED"; exit 1 ;;
+          esac
+
+      - name: Install sysl
+        run: |
+          file="$RUNNER_TEMP/sysl.tar.gz"
+          curl -fsSL --retry 3 -o "$file" \
+            "https://github.com/sysl-lang/sysl/releases/download/v$SYSL/sysl-$SYSL-${{ matrix.target }}.tar.gz"
+          echo "${{ matrix.sum }}  $file" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/sysl"
+          tar -xzf "$file" -C "$RUNNER_TEMP/sysl"
+          dirname "$(find "$RUNNER_TEMP/sysl" -path '*/bin/sysl' -type f)" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: sysl test .

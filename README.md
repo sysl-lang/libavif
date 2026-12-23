@@ -8,7 +8,7 @@ longer to write than either.
 
 ```
 dependencies {
-  libavif { git = "github.com/sysl-lang/libavif", version = "0.2.0" }
+  libavif { git = "github.com/sysl-lang/libavif", version = "0.2.1" }
 }
 ```
 
@@ -138,8 +138,9 @@ For pixels decoded into a slice of your own, call `transformed(px, info, channel
 
 The file holds a crop as fractions about the centre, and libavif converts it. **A crop that is malformed,
 falls between pixels or leaves the image makes the file `Corrupt`**, with the reason in the detail, from
-`probe` as from a decode. (libavif before 1.2 also refuses an odd offset in a `Yuv420` or `Yuv422`
-image, which the format has since allowed.)
+`probe` as from a decode. (libavif before 1.2 also refuses an odd `x` in a `Yuv420` or
+`Yuv422` image and an odd `y` in a `Yuv420` one, and before 1.0.2 an odd `width` or `height` in the same
+places. The format has since allowed them.)
 
 ## What a decode leaves to you
 
@@ -199,7 +200,7 @@ sysl test .
 SYSL_EXTRA_CFLAGS="-fsanitize=address -g" sysl test .
 ```
 
-52 tests, no network. Beyond round trips, they cut a file at every length, damage every byte of one
+53 tests, no network. Beyond round trips, they cut a file at every length, damage every byte of one
 three ways, and rewrite the dimensions a container claims. Every image and ICC profile in them is made by
 the tests themselves, so there are no fixture files from anywhere else.
 
@@ -218,6 +219,9 @@ used; measured by hand, a noisy 2048 × 2048 image took 2.8 s on one thread and 
 
 **AddressSanitizer covers the sysl half only.** libavif arrives compiled, so its own code is not
 instrumented.
+
+**The suite runs on libavif 1.0 and on the current one** at every push: Ubuntu 24.04's package is 1.0, and
+Homebrew's is the latest.
 
 ## What is deliberately not bound
 
