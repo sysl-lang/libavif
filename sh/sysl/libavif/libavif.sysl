@@ -1,0 +1,647 @@
+// AVIF for sysl — decoding and encoding over the libavif the platform ships.
+//
+// **AVIF is a still image compressed by AV1**, a video codec, inside a HEIF container. It is smaller
+// than JPEG and WebP at the same quality, it carries an alpha channel, and it costs far more time to
+// write than either. `sh.sysl.libwebp` is the package for WebP and `sh.sysl.stb` the one for PNG and
+// JPEG.
+//
+// ## The three calls
+//
+//     import sh.sysl.libavif.*
+//
+//     val info = probe(bytes)?                       // the shape and the rest of the header
+//     val img  = decode_rgba(bytes)?                 // &Image; img.pixels() is width*height*4 bytes
+//     val out  = encode_rgba(px, 640, 480,           // &Encoded; out.bytes() is a whole .avif file
+//                            quality = 60, speed = 6, chroma = Yuv420)?
+//
+// `probe` reads the container and decodes nothing, so it is the call for an image's dimensions and
+// the one to make before deciding whether to decode a file at all.
+//
+// ## Who owns the pixels
+//
+// **libavif allocates, and `Image` and `Encoded` are the handles that release it.** `pixels()` and
+// `bytes()` are views into the library's storage, good for as long as the handle. `decode_rgba_into`
+// writes the pixels into a slice the program owns instead; the decoder's own working storage is
+// allocated either way.
+//
+// ## What a decode does not do
+//
+// **It does not rotate, mirror or crop.** An AVIF can ask its viewer for any of the three, and
+// libavif leaves them to the caller, so the pixels here are the ones stored. `Info` reports all
+// three, and `Info.display_width` and `display_height` take the rotation into account.
+//
+// **It does not convert colours.** Pixels come back in the image's own colour space, at eight bits a
+// channel whatever the file's depth is, and an encode labels its pixels sRGB. `Info.srgb` says
+// whether the first is already the second.
+//
+// **It does not read animations.** `probe` counts the frames, and a decode of a file with more than
+// one is `Error.Animated` rather than a silent first frame.
+
+module sh.sysl.libavif
+
+import sh.sysl.libavif.c
+import sysl.slices.{as_ptr, as_mut_ptr}
+import sysl.raw.ptr_cast
+import sysl.text.{from_cstring, from_utf8_lossy}
+
+// Why a decode or an encode did not happen. **`detail` is libavif's own account**: what the result
+// code means and, where the library gave one, the sentence saying what it found.
+enum Error
+    // The bytes are not an AVIF file: they do not open with a file-type box naming AVIF.
+    NotAvif
+
+    // The input stops before the image does — a partial download rather than a corrupt file.
+    Truncated
+
+    // The file is an AVIF, and either its container or the image inside is damaged. A file larger
+    // than `max_dimension` or `max_pixels` also arrives here, because that is how libavif reports
+    // one.
+    Corrupt(detail: string)
+
+    // More than one frame. `probe` still answers for such a file.
+    Animated
+
+    // Nothing is wrong with the file or the request, and this build of libavif cannot serve it. A
+    // build with no AV1 encoder answers this to every encode.
+    Unsupported(detail: string)
+
+    // A width or a height below 1 or above `max_dimension`, or more than `max_pixels` of them
+    // together.
+    Dimensions(width: int, height: int)
+
+    // The caller's pixel slice is shorter than the shape says, or its stride is narrower than a row.
+    // `needed` is how many bytes there should be.
+    Shape(needed: usize)
+
+    // An encoder setting outside its range.
+    Setting(name: string, value: int, lowest: int, highest: int)
+
+    // libavif could not allocate.
+    NoMemory
+
+    // Any other failure libavif reports.
+    Failed(detail: string)
+
+    // What went wrong, as a sentence.
+    message(self) -> string = self match
+        NotAvif -> "the bytes are not an AVIF image"
+        Truncated -> "the AVIF data stops before the image does"
+        Corrupt(detail) -> f"the AVIF data is damaged — $detail"
+        Animated -> "this is an animated AVIF, and this package decodes still images only"
+        Unsupported(detail) -> f"this build of libavif cannot do that — $detail"
+        Dimensions(width, height) ->
+            f"$width%d x $height%d is not a size libavif handles — a side is 1 to ${max_dimension()}%d and an image at most ${max_pixels()}%d pixels"
+        Shape(needed) -> f"the pixels do not match the dimensions given — $needed%d bytes were needed"
+        Setting(name, value, lowest, highest) ->
+            f"a $name of $value%d is outside $lowest%d..$highest%d"
+        NoMemory -> "libavif could not allocate the image"
+        Failed(detail) -> f"libavif failed — $detail"
+end Error
+
+impl Display for Error
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(self.message(), out, fmt)
+
+// How much colour detail is kept beside the brightness.
+enum Chroma
+    // Colour at full resolution. The one for text, line art and screenshots.
+    Yuv444
+
+    // Colour at half the width.
+    Yuv422
+
+    // Colour at half the width and half the height. The usual choice for photographs.
+    Yuv420
+
+    // No colour at all: an encode keeps the brightness and drops the rest, and a decode answers grey.
+    Yuv400
+
+    private[libavif] code(self) -> int = self match
+        Yuv444 -> c.PIXEL_FORMAT_YUV444
+        Yuv422 -> c.PIXEL_FORMAT_YUV422
+        Yuv420 -> c.PIXEL_FORMAT_YUV420
+        Yuv400 -> c.PIXEL_FORMAT_YUV400
+
+    private[libavif] name(self) -> string = self match
+        Yuv444 -> "4:4:4"
+        Yuv422 -> "4:2:2"
+        Yuv420 -> "4:2:0"
+        Yuv400 -> "4:0:0"
+end Chroma
+
+impl Display for Chroma
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(self.name(), out, fmt)
+
+private chroma_of(code: int) -> Option[Chroma] =
+    if code == c.PIXEL_FORMAT_YUV444 then Some(Yuv444)
+    elif code == c.PIXEL_FORMAT_YUV422 then Some(Yuv422)
+    elif code == c.PIXEL_FORMAT_YUV420 then Some(Yuv420)
+    elif code == c.PIXEL_FORMAT_YUV400 then Some(Yuv400)
+    else None
+
+// The mirroring a file asks its viewer for.
+enum Mirror
+    Unmirrored
+
+    // Top and bottom change places.
+    TopBottom
+
+    // Left and right change places.
+    LeftRight
+
+// What the container says, without decoding anything.
+struct Info
+    // The stored image, and the shape a decode answers.
+    width: int
+    height: int
+
+    // Bits a channel: 8, 10 or 12. A decode answers 8 whatever this is.
+    depth: int
+
+    chroma: Chroma
+
+    // Whether there is an alpha channel. `decode_rgba` works either way.
+    has_alpha: bool
+
+    // How many frames there are. More than one is an animation, which a decode refuses.
+    frames: int
+
+    // The rotation the viewer is asked for, in quarter turns **anticlockwise**, 0 to 3. The mirroring
+    // comes after it.
+    quarter_turns: int
+    mirror: Mirror
+
+    // Whether the viewer is asked to show only part of the image. The crop comes before the rotation.
+    cropped: bool
+
+    // Whether the file carries an ICC profile. Where it does, the profile is what defines the colours.
+    has_icc: bool
+
+    // Whether the pixels are sRGB as far as the file says: no ICC profile, and colour codes that name
+    // sRGB or name nothing.
+    srgb: bool
+
+    // How many bytes `decode_rgba` will produce for this image.
+    rgba_len(self) -> usize = usize(self.width) * usize(self.height) * 4
+
+    // How many bytes `decode_rgb` will produce for this image.
+    rgb_len(self) -> usize = usize(self.width) * usize(self.height) * 3
+
+    // The width and the height a viewer shows once it has applied the rotation. A crop is not taken
+    // into account.
+    display_width(self) -> int = if self.quarter_turns % 2 == 1 then self.height else self.width
+
+    display_height(self) -> int = if self.quarter_turns % 2 == 1 then self.width else self.height
+end Info
+
+impl Display for Info
+    display(self, out: *Writer, fmt: FormatSpec)
+        val alpha = if self.has_alpha then ", alpha" else ""
+        val anim = if self.frames > 1 then f", ${self.frames}%d frames" else ""
+
+        display_str(f"${self.width}%d x ${self.height}%d ${self.chroma} ${self.depth}%d-bit$alpha$anim", out, fmt)
+    end display
+
+// ## What the library is
+
+// The libavif actually linked, as `"1.4.2"`.
+version() -> string = from_cstring(c.version()).unwrap_or("")
+
+// The longest side this package will encode, and libavif's own limit on what it will decode.
+max_dimension() -> int = c.DEFAULT_IMAGE_DIMENSION_LIMIT
+
+// The most pixels this package will encode, and libavif's own limit on what it will decode.
+max_pixels() -> int = c.DEFAULT_IMAGE_SIZE_LIMIT
+
+// ## What a result code means
+
+// libavif's account of a failure: the result's meaning, then the diagnostic where there is one.
+private account(result: int, diag: []const u8) -> string
+    val meaning = from_cstring(c.result_to_string(result)).unwrap_or("unknown result")
+
+    var n = 0usize
+
+    while n < diag.len && diag[n] != 0
+        n += 1
+
+    if n == 0 then meaning else f"$meaning: ${from_utf8_lossy(diag[0..<n])}"
+end account
+
+// What a failed call means here, whichever half of the library made it.
+private fault(result: int, diag: []const u8) -> Error =
+    if result == c.RESULT_OUT_OF_MEMORY then NoMemory
+    elif result == c.RESULT_NO_CODEC_AVAILABLE || result == c.RESULT_NOT_IMPLEMENTED then
+        Unsupported(account(result, diag))
+    else Failed(account(result, diag))
+
+// Whether what there is of the first box's type is the file-type box's.
+private opens_like_a_box_file(data: []const u8) -> bool
+    val ftyp: [4]u8 = [u8('f'), u8('t'), u8('y'), u8('p')]
+
+    for i in 4..<8
+        if i < data.len && data[i] != ftyp[i - 4] then return false
+
+    true
+end opens_like_a_box_file
+
+// The big-endian number in the `n` bytes at `at`.
+private big_endian(data: []const u8, at: usize, n: usize) -> u64
+    var value = 0u64
+
+    for i in at..<at + n
+        value = (value << 8) | u64(data[i])
+
+    value
+end big_endian
+
+// Whether the file's top-level boxes say there should be more of it: one claims more bytes than there
+// are, or they end before the media-data box, which is where the image is and which comes last.
+//
+// libavif reports a file cut inside a box as damaged, because from where it stands the box's
+// contents make no sense. The boxes themselves say how long the file should have been, which is what
+// tells a partial download from a corrupt file.
+private short_of_its_boxes(data: []const u8) -> bool
+    val mdat: [4]u8 = [u8('m'), u8('d'), u8('a'), u8('t')]
+
+    var rest = data
+    var image_seen = false
+
+    while rest.len > 0
+        if rest.len < 8 then return true
+
+        var size = big_endian(rest, 0, 4)
+
+        if rest[4..<8] == mdat[..] then image_seen = true
+
+        // A size of 1 means the real one follows the type, in eight bytes. A size of 0 means the box
+        // runs to the end of the file, wherever that is.
+        if size == 1
+            if rest.len < 16 then return true
+
+            size = big_endian(rest, 8, 8)
+        elif size == 0
+            return false
+
+        // Smaller than its own header: damage, and nothing after it can be measured.
+        if size < 8 then return false
+
+        if size > u64(rest.len) then return true
+
+        rest = rest[usize(size)..<rest.len]
+
+    !image_seen
+end short_of_its_boxes
+
+// What a failed parse or decode means, given the file it failed on.
+private read_fault(result: int, diag: []const u8, data: []const u8) -> Error =
+    if result == c.RESULT_OUT_OF_MEMORY then NoMemory
+    elif !opens_like_a_box_file(data) then NotAvif
+    elif result == c.RESULT_TRUNCATED_DATA || short_of_its_boxes(data) then Truncated
+    elif result == c.RESULT_INVALID_FTYP then NotAvif
+    elif result == c.RESULT_NO_CODEC_AVAILABLE || result == c.RESULT_NOT_IMPLEMENTED then
+        Unsupported(account(result, diag))
+    else Corrupt(account(result, diag))
+
+// ## Reading
+
+// Whether these bytes begin a file that says it is an AVIF.
+//
+// **This is the file-type box and nothing else**, a few dozen bytes, so it is cheap and it is not a
+// validation.
+is_avif(data: []const u8) -> bool
+    var input = c.ROData(as_ptr(data), data.len)
+
+    data.len > 0 && c.peek_compatible_file_type(&input) != 0
+
+// A decoder over `data`, released when this goes. `data` must outlive it.
+struct Reader
+    private raw: *c.Decoder
+    private data: []const u8
+
+    // libavif's account of what `result` means for this file.
+    private fault(self, result: int) -> Error = read_fault(result, self.raw.diag[..], self.data)
+
+    // What the container said.
+    private info(self) -> Result[Info, Error]
+        val image = self.raw.image
+        val flags = image.transform_flags
+        val has_icc = image.icc.size > 0
+
+        val chroma = chroma_of(image.yuv_format).ok_or(Corrupt("the image has no colour planes"))?
+
+        // An unspecified code is 2, and a viewer reads it as sRGB. BT.709 is sRGB's own primaries.
+        val srgb = !has_icc &&
+            (image.color_primaries == c.COLOR_PRIMARIES_SRGB ||
+                image.color_primaries == c.COLOR_PRIMARIES_UNSPECIFIED) &&
+            (image.transfer_characteristics == c.TRANSFER_CHARACTERISTICS_SRGB ||
+                image.transfer_characteristics == c.TRANSFER_CHARACTERISTICS_UNSPECIFIED)
+
+        Ok(Info(
+            width = int(image.width),
+            height = int(image.height),
+            depth = int(image.depth),
+            chroma = chroma,
+            has_alpha = self.raw.alpha_present != 0,
+            frames = self.raw.image_count,
+            quarter_turns = if (flags & c.TRANSFORM_IROT) != 0 then int(image.irot_angle) else 0,
+            mirror = if (flags & c.TRANSFORM_IMIR) == 0 then Unmirrored
+                elif image.imir_axis == 0 then TopBottom
+                else LeftRight,
+            cropped = (flags & c.TRANSFORM_CLAP) != 0,
+            has_icc = has_icc,
+            srgb = srgb))
+    end info
+
+    // Decodes the image into the decoder's planes and points `rgb` at its shape, eight bits a
+    // channel. What is left is somewhere to put the pixels.
+    //
+    // **The shape is read after the decode**, because libavif documents that decoding may change what
+    // the container said, and the pixels are written to the shape it has then.
+    private decode(self, format: int, rgb: *c.RGBImage) -> Result[Info, Error]
+        if self.info()?.frames > 1 then return Err(Animated)
+
+        val status = c.decoder_next_image(self.raw)
+
+        if status != c.RESULT_OK then return Err(self.fault(status))
+
+        c.rgb_image_set_defaults(rgb, self.raw.image)
+
+        rgb.depth = 8
+        rgb.format = format
+
+        self.info()
+    end decode
+end Reader
+
+impl Drop for Reader
+    drop(self)
+        c.decoder_destroy(self.raw)
+    end drop
+
+// Opens a file and reads its container.
+private open(data: []const u8) -> Result[&Reader, Error]
+    val raw = c.decoder_create()
+
+    if raw == null then return Err(NoMemory)
+
+    val reader = Reader(raw, data)
+
+    // This package answers neither, and a file damaged only there still has an image in it.
+    raw.ignore_exif = 1
+    raw.ignore_xmp = 1
+
+    var status = c.decoder_set_io_memory(raw, as_ptr(data), data.len)
+
+    if status == c.RESULT_OK then status = c.decoder_parse(raw)
+
+    if status != c.RESULT_OK then return Err(reader.fault(status))
+
+    Ok(reader)
+end open
+
+// The dimensions and the rest of what the container says. **Nothing is decoded**, so the cost does not
+// depend on the size of the image.
+//
+// **The dimensions are the ones a decode answers, whatever the image inside is**: where the two
+// disagree, libavif scales the image to what the container says. So a file of a few hundred bytes can
+// ask for `max_pixels` of them, a gigabyte of RGBA, and this is where to find that out.
+//
+// It is handed the whole file. One that has been cut short is usually `Truncated` here, and may
+// instead answer where the container itself survived; the decoders are what insist on all of it.
+probe(data: []const u8) -> Result[Info, Error] = open(data)?.info()
+
+private blank() -> c.RGBImage = c.RGBImage(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, 0)
+
+// Decoded pixels, owned by libavif until this handle goes.
+//
+// The rows are packed — `width * channels` bytes each, no padding — and the first pixel is the top
+// left.
+struct Image
+    private raw: c.RGBImage
+
+    width: int
+    height: int
+
+    // 4 from `decode_rgba` and 3 from `decode_rgb`. There is no other value.
+    channels: int
+
+    // The pixels in scan order. **A view into libavif's storage**, so it lives exactly as long as
+    // this handle — a caller keeping the bytes past that has to copy them.
+    pixels(self) -> []const u8 = self.raw.pixels[0..<self.len()]
+
+    // How many bytes the pixels occupy.
+    len(self) -> usize = usize(self.width) * usize(self.height) * usize(self.channels)
+end Image
+
+impl Drop for Image
+    drop(self)
+        var raw = self.raw
+
+        c.rgb_image_free_pixels(&raw)
+    end drop
+
+private decode(data: []const u8, format: int, channels: int) -> Result[&Image, Error]
+    val reader = open(data)?
+
+    var rgb = blank()
+
+    val info = reader.decode(format, &rgb)?
+
+    val allocated = c.rgb_image_allocate_pixels(&rgb)
+
+    if allocated != c.RESULT_OK then return Err(reader.fault(allocated))
+
+    val image = Image(rgb, info.width, info.height, channels)
+
+    // `Image` promises packed rows, and the row length is libavif's to choose.
+    if usize(rgb.row_bytes) != usize(info.width) * usize(channels) then
+        return Err(Failed("libavif padded the rows of an RGB image"))
+
+    val converted = c.image_yuv_to_rgb(reader.raw.image, &rgb)
+
+    if converted != c.RESULT_OK then return Err(reader.fault(converted))
+
+    Ok(image)
+end decode
+
+// Decodes to four channels: R, G, B, A in scan order, whatever the file holds. **An image with no
+// alpha decodes to an opaque one.** The colour is never premultiplied by the alpha.
+decode_rgba(data: []const u8) -> Result[&Image, Error] = decode(data, c.RGB_FORMAT_RGBA, 4)
+
+// Decodes to three channels: R, G, B in scan order.
+//
+// **A transparent image comes out composited over black**, which is what libavif does with an alpha
+// it has nowhere to put. For any other background, take `decode_rgba` and composite.
+decode_rgb(data: []const u8) -> Result[&Image, Error] = decode(data, c.RGB_FORMAT_RGB, 3)
+
+private decode_into(data: []const u8, dst: []u8, stride: int, format: int,
+                    channels: int) -> Result[Info, Error]
+    val reader = open(data)?
+
+    // The container's shape first, so that a slice too small for it costs no decode.
+    val claimed = reader.info()?
+
+    if claimed.frames > 1 then return Err(Animated)
+
+    fits(dst, claimed.width, claimed.height, channels, stride)?
+
+    var rgb = blank()
+
+    val info = reader.decode(format, &rgb)?
+
+    // And the shape after decoding, which is the one about to be written.
+    rgb.row_bytes = u32(fits(dst, info.width, info.height, channels, stride)?)
+    rgb.pixels = as_mut_ptr(dst)
+
+    val converted = c.image_yuv_to_rgb(reader.raw.image, &rgb)
+
+    if converted != c.RESULT_OK then return Err(reader.fault(converted))
+
+    Ok(info)
+end decode_into
+
+// Decodes four channels into a slice the caller already owns, answering what the file said.
+// `Info.rgba_len` is how large `dst` has to be when the rows are packed.
+//
+// `stride` is the distance in bytes between one row and the next; 0 means the rows are packed. The
+// bytes between rows are left alone. **On an error `dst` may have been partly written.**
+decode_rgba_into(data: []const u8, dst: []u8, stride: int = 0) -> Result[Info, Error] =
+    decode_into(data, dst, stride, c.RGB_FORMAT_RGBA, 4)
+
+// The same at three channels, with `decode_rgb`'s treatment of alpha.
+decode_rgb_into(data: []const u8, dst: []u8, stride: int = 0) -> Result[Info, Error] =
+    decode_into(data, dst, stride, c.RGB_FORMAT_RGB, 3)
+
+// ## Writing
+
+// An encoded AVIF file, owned by libavif until this handle goes.
+struct Encoded
+    private raw: c.RWData
+
+    // The encoded bytes — a whole `.avif` file, ready to be written out or sent. A view into
+    // libavif's storage, so it lives exactly as long as this handle.
+    bytes(self) -> []const u8 = self.raw.data[0..<self.raw.size]
+
+    // How many bytes the encoding came to.
+    len(self) -> usize = self.raw.size
+end Encoded
+
+impl Drop for Encoded
+    drop(self)
+        var raw = self.raw
+
+        c.rw_data_free(&raw)
+    end drop
+
+// Checks a slice against the shape it is said to have, answering the row stride to use.
+//
+// libavif is never told how long a slice is, so one shorter than the shape describes would be read
+// or written past its end.
+private fits(pixels: []const u8, width: int, height: int, channels: int,
+             stride: int) -> Result[int, Error]
+    val packed = usize(width) * usize(channels)
+
+    if stride != 0 && (stride < 0 || usize(stride) < packed) then
+        return Err(Shape(packed * usize(height)))
+
+    val row = if stride == 0 then packed else usize(stride)
+    val needed = row * usize(height)
+
+    if pixels.len < needed then return Err(Shape(needed))
+
+    Ok(int(row))
+end fits
+
+// Checks the dimensions against what libavif will read back.
+private sized(width: int, height: int) -> Result[unit, Error] =
+    if width < 1 || height < 1 || width > max_dimension() || height > max_dimension() ||
+            i64(width) * i64(height) > i64(max_pixels()) then
+        Err(Dimensions(width, height))
+    else
+        Ok(())
+
+private within(name: string, value: int, lowest: int, highest: int) -> Result[unit, Error] =
+    if value < lowest || value > highest then Err(Setting(name, value, lowest, highest)) else Ok(())
+
+private encode(pixels: []const u8, width: int, height: int, format: int, channels: int,
+               quality: int, alpha_quality: int, speed: int, chroma: Chroma, threads: int,
+               stride: int) -> Result[&Encoded, Error]
+    sized(width, height)?
+    within("quality", quality, 0, 100)?
+    within("alpha quality", alpha_quality, 0, 100)?
+    within("speed", speed, 0, 10)?
+    within("thread count", threads, 1, 64)?
+
+    val row = fits(pixels, width, height, channels, stride)?
+
+    val image = c.image_create(u32(width), u32(height), 8, chroma.code())
+
+    if image == null then return Err(NoMemory)
+
+    defer c.image_destroy(image)
+
+    image.yuv_range = c.RANGE_FULL
+    image.color_primaries = c.COLOR_PRIMARIES_SRGB
+    image.transfer_characteristics = c.TRANSFER_CHARACTERISTICS_SRGB
+    image.matrix_coefficients = c.MATRIX_COEFFICIENTS_BT601
+
+    var rgb = blank()
+
+    c.rgb_image_set_defaults(&rgb, image)
+
+    rgb.format = format
+    rgb.row_bytes = u32(row)
+
+    // The conversion only reads from here; C has one struct for both directions.
+    rgb.pixels = ptr_cast(usize(as_ptr(pixels)))
+
+    val converted = c.image_rgb_to_yuv(image, &rgb)
+
+    if converted != c.RESULT_OK then return Err(fault(converted, []))
+
+    val encoder = c.encoder_create()
+
+    if encoder == null then return Err(NoMemory)
+
+    defer c.encoder_destroy(encoder)
+
+    encoder.quality = quality
+    encoder.quality_alpha = alpha_quality
+    encoder.speed = speed
+    encoder.max_threads = threads
+
+    var output = c.RWData(null, 0)
+
+    val written = c.encoder_write(encoder, image, &output)
+
+    if written != c.RESULT_OK
+        c.rw_data_free(&output)
+
+        return Err(fault(written, encoder.diag[..]))
+
+    Ok(Encoded(output))
+end encode
+
+// Encodes four-channel pixels, R, G, B, A in scan order. The colour is not premultiplied.
+//
+// **`quality` and `alpha_quality` run from 0 to 100**, on libavif's own scale: the same number does not
+// mean the same thing to a JPEG or a WebP encoder. An `alpha_quality` of 100 keeps every alpha value exactly. A `quality` of 100
+// does **not** keep every colour, because the conversion to brightness and colour difference rounds.
+//
+// **`speed` runs from 0 to 10 and is time against size.** 0 is the slowest by far, 6 is what
+// `avifenc` uses, and 10 is the fastest.
+//
+// `threads` is how many the encoder may use, 1 to 64. **The same image at another thread count may be
+// a slightly different file**, because the encoder divides a large image differently. `stride` is the distance in bytes between one
+// row of the input and the next; 0 means the rows are packed.
+//
+// **An image whose every alpha is 255 is written without an alpha channel**, and decodes the same.
+encode_rgba(pixels: []const u8, width: int, height: int, quality: int = 60,
+            alpha_quality: int = 100, speed: int = 6, chroma: Chroma = Yuv444, threads: int = 1,
+            stride: int = 0) -> Result[&Encoded, Error] =
+    encode(pixels, width, height, c.RGB_FORMAT_RGBA, 4, quality, alpha_quality, speed, chroma,
+        threads, stride)
+
+// The same for three-channel pixels, R, G, B.
+encode_rgb(pixels: []const u8, width: int, height: int, quality: int = 60, speed: int = 6,
+           chroma: Chroma = Yuv444, threads: int = 1, stride: int = 0) -> Result[&Encoded, Error] =
+    encode(pixels, width, height, c.RGB_FORMAT_RGB, 3, quality, 100, speed, chroma, threads, stride)

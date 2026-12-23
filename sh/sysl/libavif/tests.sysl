@@ -1,0 +1,802 @@
+// What this package claims, checked against files it writes, files it damages, and other programs
+// that read AVIF.
+//
+// **Two of those programs share nothing with libavif's container code.** `sips` is macOS's own image
+// reader, and `ffmpeg` has its own demuxer, so a file both of them read to the pixels that went in is
+// a sound file and not merely one libavif agrees with itself about. `avifenc` is libavif's own
+// command and checks something else: that every setting reaches the encoder, which it does when the
+// two files are the same bytes of image.
+//
+// Those tests are skipped, not failed, on a machine without the programs.
+
+module sh.sysl.libavif
+@tests
+
+import sh.sysl.libavif.c
+import sysl.harness.*
+import sysl.testing.skip
+import sysl.buf.{Buf, buf}
+import sysl.fs.{read_bytes, write_bytes, remove_dir_all, exists, make_temp_dir}
+import sysl.process.{run, Status}
+import sysl.slices.{as_ptr, as_mut_ptr}
+
+// What the fixtures need of libavif and the package does not.
+extern "avifEncoderAddImage" encoder_add_image(encoder: *c.Encoder, image: *const c.Image,
+                                               duration: u64, flags: u32) -> int
+
+extern "avifEncoderFinish" encoder_finish(encoder: *c.Encoder, output: *c.RWData) -> int
+
+extern "avifImageSetProfileICC" image_set_profile_icc(image: *c.Image, icc: *const u8, size: usize) -> int
+
+// -- Fixtures ----------------------------------------------------------------------------------------
+
+// A gradient with no hard edge, four channels, opaque: an image a lossy codec should come close to.
+private smooth(w: int, h: int) -> []u8
+    var out: []u8 = [0; usize(w) * usize(h) * 4]
+
+    for y in 0..<usize(h)
+        for x in 0..<usize(w)
+            val i = (y * usize(w) + x) * 4
+
+            out[i] = u8(x * 200 / usize(w) + 20)
+            out[i + 1] = u8(y * 200 / usize(h) + 20)
+            out[i + 2] = u8((x + y) * 100 / (usize(w) + usize(h)) + 60)
+            out[i + 3] = 255
+
+    out
+end smooth
+
+// The same with an alpha that takes many values, 0 and 255 among them.
+private translucent(w: int, h: int) -> []u8
+    var out = smooth(w, h)
+
+    for y in 0..<usize(h)
+        for x in 0..<usize(w)
+            out[(y * usize(w) + x) * 4 + 3] = if x == 0 then 0 else u8((x * 37 + y * 11) % 256)
+
+    out
+end translucent
+
+// Half structure and half xorshift noise, opaque. A smooth image compresses to nearly nothing at any
+// setting, so this is the fixture the settings are visible on.
+private detail(w: int, h: int) -> []u8
+    var out: []u8 = [0; usize(w) * usize(h) * 4]
+    var s: u32 = 0x2545F491
+
+    for i in 0..<(usize(w) * usize(h))
+        s = s ^ (s << 13)
+        s = s ^ (s >> 17)
+        s = s ^ (s << 5)
+
+        val j = i * 4
+
+        out[j] = u8(((i % 64) * 4 + usize(s & 63)) % 256)
+        out[j + 1] = u8(((i / 64) * 3 + usize((s >> 8) & 63)) % 256)
+        out[j + 2] = u8(usize((s >> 16) & 255))
+        out[j + 3] = 255
+
+    out
+end detail
+
+// Drops the fourth channel.
+private three(rgba: []const u8) -> []u8
+    var out: []u8 = [0; rgba.len / 4 * 3]
+
+    for i in 0..<(rgba.len / 4)
+        for k in 0..<3
+            out[i * 3 + k] = rgba[i * 4 + k]
+
+    out
+end three
+
+// The furthest any byte is from its counterpart.
+private worst(a: []const u8, b: []const u8) -> int
+    assert_eq(a.len, b.len, "the two images are different sizes")
+
+    var most = 0
+
+    for i in 0..<a.len
+        val d = if a[i] > b[i] then int(a[i] - b[i]) else int(b[i] - a[i])
+
+        if d > most then most = d
+
+    most
+end worst
+
+// What a crafted file is to say, beyond what `encode_rgba` can write.
+struct Craft
+    depth: u32 = 8
+    frames: int = 1
+    flags: u32 = 0
+    angle: u8 = 0
+    axis: u8 = 0
+    icc: bool = false
+    primaries: u16 = 1
+
+// A file with container features this package reads and does not write.
+private craft(w: int, h: int, how: Craft) -> Buf[u8]
+    val px = smooth(w, h)
+
+    val image = c.image_create(u32(w), u32(h), how.depth, c.PIXEL_FORMAT_YUV444)
+
+    defer c.image_destroy(image)
+
+    image.color_primaries = how.primaries
+    image.transfer_characteristics = c.TRANSFER_CHARACTERISTICS_SRGB
+    image.matrix_coefficients = c.MATRIX_COEFFICIENTS_BT601
+    image.transform_flags = how.flags
+    image.irot_angle = how.angle
+    image.imir_axis = how.axis
+
+    // The middle half of the image, centred.
+    image.clap = [u32(w / 2), 1, u32(h / 2), 1, 0, 1, 0, 1]
+
+    if how.icc
+        val profile: [4]u8 = [1, 2, 3, 4]
+
+        assert_eq(image_set_profile_icc(image, as_ptr(profile[..]), 4), c.RESULT_OK)
+
+    var rgb = c.RGBImage(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null, 0)
+
+    c.rgb_image_set_defaults(&rgb, image)
+
+    rgb.depth = 8
+    rgb.format = c.RGB_FORMAT_RGBA
+    rgb.pixels = as_mut_ptr(px)
+    rgb.row_bytes = u32(w * 4)
+
+    assert_eq(c.image_rgb_to_yuv(image, &rgb), c.RESULT_OK)
+
+    val encoder = c.encoder_create()
+
+    defer c.encoder_destroy(encoder)
+
+    encoder.speed = 10
+    encoder.quality = 90
+
+    for _ in 0..<how.frames
+        // 2 is "the only frame", which is what makes the file a still image.
+        assert_eq(encoder_add_image(encoder, image, 1, if how.frames == 1 then 2 else 0), c.RESULT_OK)
+
+    var raw = c.RWData(null, 0)
+
+    assert_eq(encoder_finish(encoder, &raw), c.RESULT_OK)
+
+    var out: Buf[u8] = buf()
+
+    out.extend(raw.data[0..<raw.size])
+    c.rw_data_free(&raw)
+
+    out
+end craft
+
+// Where `what` first appears.
+private find(data: []const u8, what: string) -> usize
+    val w = what.bytes
+
+    for i in 0..<(data.len - w.len)
+        if data[i..<i + w.len] == w then return i
+
+    panic(f"the fixture has no $what in it")
+end find
+
+private copy(data: []const u8) -> []u8
+    var out: []u8 = [0; data.len]
+
+    for i in 0..<data.len
+        out[i] = data[i]
+
+    out
+end copy
+
+private name_of(e: Error) -> string = e match
+    NotAvif -> "NotAvif"
+    Truncated -> "Truncated"
+    Corrupt(_) -> "Corrupt"
+    Animated -> "Animated"
+    Unsupported(_) -> "Unsupported"
+    Dimensions(_, _) -> "Dimensions"
+    Shape(_) -> "Shape"
+    Setting(_, _, _, _) -> "Setting"
+    NoMemory -> "NoMemory"
+    Failed(_) -> "Failed"
+
+// -- Round trips -------------------------------------------------------------------------------------
+
+@test("a round trip keeps the shape exactly and the pixels close")
+round_trip_is_close()
+    val src = smooth(64, 48)
+    val back = decode_rgba(encode_rgba(src, 64, 48, quality = 95, speed = 9).unwrap().bytes()).unwrap()
+
+    assert_eq(back.width, 64)
+    assert_eq(back.height, 48)
+    assert_eq(back.channels, 4)
+    assert_eq(back.len(), src.len)
+
+    val off = worst(back.pixels(), src)
+
+    assert(off <= 6, f"a quality-95 round trip moved a channel by $off%d")
+end round_trip_is_close
+
+@test("a three-channel round trip keeps the channels in order")
+rgb_round_trip_is_close()
+    val src = three(smooth(64, 48))
+    val file = encode_rgb(src, 64, 48, quality = 95, speed = 9).unwrap()
+    val back = decode_rgb(file.bytes()).unwrap()
+
+    assert_eq(back.channels, 3)
+
+    val off = worst(back.pixels(), src)
+
+    assert(off <= 6, f"a quality-95 round trip moved a channel by $off%d")
+    assert_eq(probe(file.bytes()).unwrap().has_alpha, false)
+end rgb_round_trip_is_close
+
+@test("alpha comes back exactly at an alpha quality of 100, and the colour beside it stays close")
+alpha_is_exact()
+    val src = translucent(61, 47)
+    val file = encode_rgba(src, 61, 47, quality = 95, speed = 9).unwrap()
+
+    assert(probe(file.bytes()).unwrap().has_alpha)
+
+    val back = decode_rgba(file.bytes()).unwrap()
+    val px = back.pixels()
+
+    for i in 0..<(61 * 47)
+        assert_eq(px[i * 4 + 3], src[i * 4 + 3], "an alpha value changed")
+
+    // Every colour, the one under a zero alpha too: nothing here premultiplies.
+    val off = worst(three(px), three(src))
+
+    assert(off <= 6, f"the colour beside the alpha moved by $off%d")
+end alpha_is_exact
+
+@test("four opaque channels are written as three")
+opaque_alpha_is_dropped()
+    val file = encode_rgba(smooth(32, 32), 32, 32, speed = 9).unwrap()
+
+    assert_eq(probe(file.bytes()).unwrap().has_alpha, false)
+
+    val px = decode_rgba(file.bytes()).unwrap()
+
+    for i in 0..<(32 * 32)
+        assert_eq(px.pixels()[i * 4 + 3], 255)
+end opaque_alpha_is_dropped
+
+@test("three channels out of a transparent image are composited over black")
+rgb_of_alpha_is_over_black()
+    // One flat colour, half transparent on the left and opaque on the right.
+    var src: []u8 = [200; 32 * 32 * 4]
+
+    for i in 0..<(32 * 32)
+        src[i * 4 + 3] = if i % 32 < 16 then 128 else 255
+
+    val file = encode_rgba(src, 32, 32, quality = 95, speed = 9).unwrap()
+    val back = decode_rgb(file.bytes()).unwrap()
+
+    assert(int(back.pixels()[0]) - 100 <= 4 && 100 - int(back.pixels()[0]) <= 4,
+        f"half of 200 over black came out as ${back.pixels()[0]}%d")
+    assert(back.pixels()[31 * 3] >= 196, "an opaque pixel was darkened")
+end rgb_of_alpha_is_over_black
+
+@test("odd dimensions survive every chroma layout, down to one pixel")
+odd_dimensions()
+    for chroma in [Yuv444, Yuv422, Yuv420, Yuv400]
+        for (w, h) in [(1, 1), (1, 7), (7, 1), (3, 5), (33, 17), (65, 63)]
+            val src = translucent(w, h)
+            val file = encode_rgba(src, w, h, quality = 90, speed = 10, chroma = chroma).unwrap()
+            val info = probe(file.bytes()).unwrap()
+
+            assert_eq(info.width, w)
+            assert_eq(info.height, h)
+            assert_eq(info.chroma, chroma)
+
+            val back = decode_rgba(file.bytes()).unwrap()
+
+            assert_eq(back.width, w)
+            assert_eq(back.height, h)
+
+            for i in 0..<(usize(w) * usize(h))
+                assert_eq(back.pixels()[i * 4 + 3], src[i * 4 + 3], "an alpha value changed")
+end odd_dimensions
+
+@test("4:0:0 keeps the brightness and no colour")
+grey_is_grey()
+    val back = decode_rgb(encode_rgb(three(smooth(40, 40)), 40, 40, quality = 95, speed = 9,
+        chroma = Yuv400).unwrap().bytes()).unwrap()
+
+    val px = back.pixels()
+
+    for i in 0..<(40 * 40)
+        assert(px[i * 3] == px[i * 3 + 1] && px[i * 3] == px[i * 3 + 2], "a grey pixel has a colour")
+
+    assert(px[px.len - 1] > px[0] + 100, "the brightness did not survive")
+end grey_is_grey
+
+// -- The settings reach the encoder ------------------------------------------------------------------
+
+@test("a higher quality is a larger file")
+quality_reaches_the_encoder()
+    val src = detail(96, 96)
+
+    assert(encode_rgba(src, 96, 96, quality = 10, speed = 9).unwrap().len() * 2 <
+        encode_rgba(src, 96, 96, quality = 90, speed = 9).unwrap().len())
+    assert(encode_rgb(three(src), 96, 96, quality = 10, speed = 9).unwrap().len() * 2 <
+        encode_rgb(three(src), 96, 96, quality = 90, speed = 9).unwrap().len())
+end quality_reaches_the_encoder
+
+@test("the alpha quality is separate from the colour's")
+alpha_quality_reaches_the_encoder()
+    val src = translucent(64, 64)
+
+    val rough = encode_rgba(src, 64, 64, quality = 60, alpha_quality = 5, speed = 9).unwrap()
+    val exact = encode_rgba(src, 64, 64, quality = 60, alpha_quality = 100, speed = 9).unwrap()
+
+    assert(rough.len() < exact.len())
+
+    // The colour is the same either way, and the alpha is not.
+    val a = decode_rgba(rough.bytes()).unwrap()
+    val b = decode_rgba(exact.bytes()).unwrap()
+
+    assert_slice_eq(three(a.pixels()), three(b.pixels()), "the alpha quality changed the colour")
+    assert(a.pixels() != b.pixels(), "the alpha quality changed nothing")
+end alpha_quality_reaches_the_encoder
+
+@test("the stride reaches the encoder, so the bytes between rows are not read as picture")
+stride_reaches_the_encoder()
+    val w = 32
+    val h = 20
+    val row = w * 4 + 17
+
+    val src = translucent(w, h)
+
+    var padded: []u8 = [0xA5; usize(row) * usize(h)]
+
+    for y in 0..<usize(h)
+        for i in 0..<usize(w * 4)
+            padded[y * usize(row) + i] = src[y * usize(w * 4) + i]
+
+    assert_slice_eq(encode_rgba(padded, w, h, speed = 9, stride = row).unwrap().bytes(),
+        encode_rgba(src, w, h, speed = 9).unwrap().bytes(), "the padding changed the image")
+end stride_reaches_the_encoder
+
+// Whether the threads are *used* shows in the time and nowhere else, so that is not asked here. The
+// two files need not be the same bytes, since the encoder may divide the work differently.
+@test("an encode with several threads is a whole file")
+threads_are_accepted()
+    val src = smooth(200, 150)
+    val file = encode_rgba(src, 200, 150, quality = 95, speed = 9, threads = 8).unwrap()
+
+    assert(worst(decode_rgba(file.bytes()).unwrap().pixels(), src) <= 6)
+end threads_are_accepted
+
+@test("the colours are labelled: sRGB, through the BT.601 matrix, full range")
+colours_are_labelled()
+    val file = encode_rgba(smooth(16, 16), 16, 16, speed = 9).unwrap()
+    val at = find(file.bytes(), "nclx") + 4
+
+    // Primaries, transfer and matrix, two bytes each, and then the range in the top bit.
+    val label: [7]u8 = [0, 1, 0, 13, 0, 6, 0x80]
+
+    assert_slice_eq(file.bytes()[at..<at + 7], label[..])
+end colours_are_labelled
+
+@test("an encode refuses what it cannot be asked for, and says which part")
+encode_checks_its_arguments()
+    val src = smooth(8, 8)
+
+    for (w, h) in [(0, 8), (8, 0), (-1, 8), (32769, 1), (1, 32769), (32768, 32768), (2147483647, 2147483647)]
+        assert_eq(name_of(encode_rgba(src, w, h).unwrap_err()), "Dimensions")
+
+    for q in [-1, 101]
+        assert_eq(name_of(encode_rgba(src, 8, 8, quality = q).unwrap_err()), "Setting")
+        assert_eq(name_of(encode_rgba(src, 8, 8, alpha_quality = q).unwrap_err()), "Setting")
+
+    for s in [-1, 11]
+        assert_eq(name_of(encode_rgba(src, 8, 8, speed = s).unwrap_err()), "Setting")
+
+    for t in [0, 65]
+        assert_eq(name_of(encode_rgb(src, 8, 8, threads = t).unwrap_err()), "Setting")
+
+    assert_eq(encode_rgba(src, 8, 8, speed = 11).unwrap_err().message(), "a speed of 11 is outside 0..10")
+
+    // One byte short, a stride narrower than a row, and one below zero.
+    assert_eq(name_of(encode_rgba(src[0..<src.len - 1], 8, 8).unwrap_err()), "Shape")
+    assert_eq(name_of(encode_rgba(src, 8, 8, stride = 31).unwrap_err()), "Shape")
+    assert_eq(name_of(encode_rgba(src, 8, 8, stride = -32).unwrap_err()), "Shape")
+    assert_eq(name_of(encode_rgba(src, 8, 8, stride = 33).unwrap_err()), "Shape")
+    assert(encode_rgba(src, 8, 8, speed = 10).is_ok())
+end encode_checks_its_arguments
+
+// -- Reading the container ---------------------------------------------------------------------------
+
+@test("probe reports what an encode wrote")
+probe_reads_the_container()
+    val file = encode_rgba(translucent(70, 30), 70, 30, speed = 9, chroma = Yuv420).unwrap()
+    val info = probe(file.bytes()).unwrap()
+
+    assert_eq(info.width, 70)
+    assert_eq(info.height, 30)
+    assert_eq(info.depth, 8)
+    assert_eq(info.chroma, Yuv420)
+    assert(info.has_alpha)
+    assert_eq(info.frames, 1)
+    assert_eq(info.quarter_turns, 0)
+    assert_eq(info.mirror, Unmirrored)
+    assert_eq(info.cropped, false)
+    assert_eq(info.has_icc, false)
+    assert(info.srgb, "an encode is meant to label its pixels sRGB")
+    assert_eq(info.rgba_len(), 70 * 30 * 4)
+    assert_eq(info.rgb_len(), 70 * 30 * 3)
+    assert_eq(f"$info", "70 x 30 4:2:0 8-bit, alpha")
+    assert(is_avif(file.bytes()))
+end probe_reads_the_container
+
+@test("probe decodes nothing: it answers for a file whose image is rubbish")
+probe_does_not_decode()
+    val file = copy(encode_rgba(detail(64, 64), 64, 64, speed = 9).unwrap().bytes())
+
+    for i in find(file, "mdat") + 4..<file.len
+        file[i] = 0xFF
+
+    val info = probe(file).unwrap()
+
+    assert_eq(info.width, 64)
+    assert_eq(info.height, 64)
+    assert_eq(name_of(decode_rgba(file).unwrap_err()), "Corrupt")
+end probe_does_not_decode
+
+@test("a rotation, a mirroring and a crop are reported and not applied")
+transformations_are_reported()
+    val turned = craft(40, 24, Craft(flags = c.TRANSFORM_IROT, angle = 3))
+    val info = probe(turned.view()).unwrap()
+
+    assert_eq(info.width, 40)
+    assert_eq(info.height, 24)
+    assert_eq(info.quarter_turns, 3)
+    assert_eq(info.display_width(), 24)
+    assert_eq(info.display_height(), 40)
+    assert_eq(info.mirror, Unmirrored)
+
+    val px = decode_rgba(turned.view()).unwrap()
+
+    assert_eq(px.width, 40)
+    assert(worst(px.pixels(), smooth(40, 24)) <= 10, "a decode moved the pixels about")
+
+    val over = probe(craft(40, 24, Craft(flags = c.TRANSFORM_IROT, angle = 2)).view()).unwrap()
+
+    assert_eq(over.quarter_turns, 2)
+    assert_eq(over.display_width(), 40)
+
+    assert_eq(probe(craft(40, 24, Craft(flags = c.TRANSFORM_IMIR, axis = 0)).view()).unwrap().mirror, TopBottom)
+    assert_eq(probe(craft(40, 24, Craft(flags = c.TRANSFORM_IMIR, axis = 1)).view()).unwrap().mirror, LeftRight)
+
+    val cut = probe(craft(40, 24, Craft(flags = c.TRANSFORM_CLAP)).view()).unwrap()
+
+    assert(cut.cropped)
+    assert_eq(cut.width, 40)
+end transformations_are_reported
+
+@test("a file that is not sRGB says so")
+colour_is_reported()
+    val profiled = probe(craft(16, 16, Craft(icc = true)).view()).unwrap()
+
+    assert(profiled.has_icc)
+    assert(!profiled.srgb)
+
+    // 9 is BT.2020 and 2 is "unspecified".
+    assert(!probe(craft(16, 16, Craft(primaries = 9)).view()).unwrap().srgb)
+    assert(probe(craft(16, 16, Craft(primaries = 2)).view()).unwrap().srgb)
+end colour_is_reported
+
+@test("a ten-bit and a twelve-bit file decode to eight bits")
+deeper_files_decode()
+    for depth in [10u32, 12u32]
+        val file = craft(48, 32, Craft(depth = depth))
+
+        assert_eq(probe(file.view()).unwrap().depth, int(depth))
+
+        val back = decode_rgba(file.view()).unwrap()
+
+        assert_eq(back.len(), 48 * 32 * 4)
+        assert(worst(back.pixels(), smooth(48, 32)) <= 10, "the deeper file came back as another image")
+end deeper_files_decode
+
+@test("an animation is counted by probe and refused by every decode")
+animation_is_refused()
+    val file = craft(32, 32, Craft(frames = 3))
+    val info = probe(file.view()).unwrap()
+
+    assert_eq(info.frames, 3)
+    assert_eq(info.width, 32)
+
+    var dst: []u8 = [0; 32 * 32 * 4]
+
+    assert_eq(name_of(decode_rgba(file.view()).unwrap_err()), "Animated")
+    assert_eq(name_of(decode_rgb(file.view()).unwrap_err()), "Animated")
+    assert_eq(name_of(decode_rgba_into(file.view(), dst).unwrap_err()), "Animated")
+end animation_is_refused
+
+// -- Truncated and hostile input ---------------------------------------------------------------------
+
+@test("a file cut anywhere is truncated")
+every_prefix_is_truncated()
+    // The cut after the metadata is the hard one, since every box left is whole. libavif words it
+    // differently when the image is larger than what remains, so one file is mostly image.
+    for file in [encode_rgba(translucent(40, 40), 40, 40, speed = 9).unwrap(),
+            encode_rgb(three(smooth(16, 16)), 16, 16, speed = 9).unwrap()]
+        for n in 0..<file.len()
+            val cut = file.bytes()[0..<n]
+
+            assert_eq(name_of(decode_rgba(cut).unwrap_err()), "Truncated", f"decoding the first $n%d bytes")
+
+            // `probe` may answer, and then it answers correctly.
+            probe(cut) match
+                Ok(info) -> assert(info.width == 40 || info.width == 16)
+                Err(e) -> assert_eq(name_of(e), "Truncated", f"probing the first $n%d bytes")
+end every_prefix_is_truncated
+
+@test("bytes that were never an AVIF are refused as such")
+other_files_are_refused()
+    val png: []u8 = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]
+    val heic = copy(encode_rgba(smooth(16, 16), 16, 16, speed = 10).unwrap().bytes())
+
+    // A HEIF file of another kind: the same boxes, and a file-type box that never says AVIF.
+    for i in 8..<int(heic[3])
+        heic[i] = u8('x')
+
+    for data in [png[..], "hello".bytes, "<html><body>not found</body></html>".bytes, heic[..]]
+        assert_eq(is_avif(data), false)
+        assert_eq(name_of(probe(data).unwrap_err()), "NotAvif")
+        assert_eq(name_of(decode_rgba(data).unwrap_err()), "NotAvif")
+
+    // No bytes at all are the start of a download as much as they are anything else.
+    assert_eq(is_avif([]), false)
+    assert_eq(name_of(probe([]).unwrap_err()), "Truncated")
+end other_files_are_refused
+
+@test("a corrupt file's error carries libavif's own account of it")
+corruption_is_explained()
+    val file = copy(encode_rgba(smooth(16, 16), 16, 16, speed = 10).unwrap().bytes())
+
+    // The primary item box, renamed: the file then has no image it calls its own.
+    file[find(file, "pitm")] = u8('x')
+
+    probe(file).unwrap_err() match
+        Corrupt(detail) -> assert(detail.len > 0, "the account is empty")
+        e -> panic(f"expected Corrupt and got ${name_of(e)}: $e")
+end corruption_is_explained
+
+// Writes a width and a height into a file's `ispe` box, which is where the container states them.
+private claim(file: []u8, w: int, h: int)
+    val at = find(file, "ispe") + 8
+
+    for k in 0..<4
+        file[at + usize(k)] = u8((w >> (24 - 8 * k)) & 255)
+        file[at + 4 + usize(k)] = u8((h >> (24 - 8 * k)) & 255)
+
+// libavif scales the image to the dimensions the container states. What this asks is that `probe`,
+// the handle and the number of bytes written all go by that one figure, since a caller sizes the
+// slice from the first.
+@test("a container that lies about the dimensions gets exactly the bytes it asked for")
+lying_dimensions()
+    val honest = encode_rgba(detail(64, 64), 64, 64, speed = 9).unwrap()
+
+    for (w, h) in [(8, 8), (64, 63), (65, 64), (1, 500), (1024, 1024)]
+        val file = copy(honest.bytes())
+
+        claim(file, w, h)
+
+        val info = probe(file).unwrap()
+
+        assert_eq(info.width, w)
+        assert_eq(info.height, h)
+
+        val image = decode_rgba(file).unwrap()
+
+        assert_eq(image.width, w)
+        assert_eq(image.height, h)
+        assert_eq(image.len(), info.rgba_len())
+
+        var dst: []u8 = [0xA5; info.rgba_len() + 64]
+
+        decode_rgba_into(file, dst[0..<info.rgba_len()]).unwrap()
+
+        for k in info.rgba_len()..<dst.len
+            assert_eq(dst[k], 0xA5, "a decode wrote past the end of its slice")
+end lying_dimensions
+
+@test("dimensions no image can have are refused before anything is decoded")
+impossible_dimensions()
+    val honest = encode_rgba(detail(64, 64), 64, 64, speed = 9).unwrap()
+
+    for (w, h) in [(0, 64), (64, 0), (32769, 1), (1, 32769), (32768, 32768), (-1, -1)]
+        val file = copy(honest.bytes())
+
+        claim(file, w, h)
+        assert_eq(name_of(probe(file).unwrap_err()), "Corrupt", f"$w%d x $h%d")
+end impossible_dimensions
+
+@test("a file with any one byte damaged decodes or is refused, and nothing else")
+every_byte_damaged()
+    val file = copy(encode_rgba(translucent(24, 24), 24, 24, speed = 10).unwrap().bytes())
+
+    var refused = 0
+
+    for i in 0..<file.len
+        for flip in [0x01u8, 0x80u8, 0xFFu8]
+            file[i] = file[i] ^ flip
+
+            decode_rgba(file) match
+                Ok(image) -> assert_eq(image.pixels().len, image.len())
+                Err(_) -> refused += 1
+
+            file[i] = file[i] ^ flip
+
+    assert(refused > 100, f"only $refused%d damaged files were refused")
+    assert(decode_rgba(file).is_ok(), "the fixture itself was changed")
+end every_byte_damaged
+
+// -- Into a caller's slice ---------------------------------------------------------------------------
+
+@test("decoding into a caller's slice gives the same pixels, and leaves the bytes between rows alone")
+decode_into_a_slice()
+    val file = encode_rgba(translucent(30, 20), 30, 20, speed = 9).unwrap()
+
+    var rgba: []u8 = [0; 30 * 20 * 4]
+
+    assert_eq(decode_rgba_into(file.bytes(), rgba).unwrap().width, 30)
+    assert_slice_eq(rgba, decode_rgba(file.bytes()).unwrap().pixels())
+
+    var rgb: []u8 = [0; 30 * 20 * 3]
+
+    decode_rgb_into(file.bytes(), rgb).unwrap()
+    assert_slice_eq(rgb, decode_rgb(file.bytes()).unwrap().pixels())
+
+    val row = 30 * 4 + 5
+
+    var spaced: []u8 = [0xA5; row * 20]
+
+    decode_rgba_into(file.bytes(), spaced, stride = row).unwrap()
+
+    for y in 0..<20
+        assert_slice_eq(spaced[y * row..<y * row + 120], rgba[y * 120..<y * 120 + 120])
+
+        for k in 120..<row
+            assert_eq(spaced[y * row + k], 0xA5, "the bytes between rows were written")
+end decode_into_a_slice
+
+@test("a slice too small for the image is refused before anything is written")
+decode_into_checks_the_slice()
+    val file = encode_rgba(smooth(30, 20), 30, 20, speed = 9).unwrap()
+
+    var dst: []u8 = [0xA5; 30 * 20 * 4]
+
+    decode_rgba_into(file.bytes(), dst[0..<dst.len - 1]).unwrap_err() match
+        Shape(needed) -> assert_eq(needed, 30 * 20 * 4)
+        e -> panic(f"expected Shape and got $e")
+
+    assert_eq(name_of(decode_rgba_into(file.bytes(), dst, stride = 119).unwrap_err()), "Shape")
+    assert_eq(name_of(decode_rgba_into(file.bytes(), dst, stride = 121).unwrap_err()), "Shape")
+    assert_eq(name_of(decode_rgba_into(file.bytes(), dst, stride = -120).unwrap_err()), "Shape")
+
+    for b in dst
+        assert_eq(b, 0xA5, "a refused decode wrote something")
+end decode_into_checks_the_slice
+
+@test("the version is libavif's")
+version_is_a_version()
+    val parts = version().split(".")
+
+    assert(parts.len >= 3 && version()[0..<2] == "1.", f"libavif says it is ${version()}")
+end version_is_a_version
+
+// -- Against other programs --------------------------------------------------------------------------
+
+private command(name: string) -> string
+    for dir in ["/opt/homebrew/bin/", "/usr/local/bin/", "/usr/bin/"]
+        if exists(dir + name) then return dir + name
+
+    skip(f"$name is not installed on this machine")
+end command
+
+private cleared(dir: string)
+    remove_dir_all(dir).unwrap()
+
+private must_run(program: string, args: []const string)
+    assert_eq(run(program, args).unwrap(), Status.Exited(0), f"$program refused")
+
+// Four opaque channels as a PNG, by way of `ffmpeg`.
+private write_png(ffmpeg: string, dir: string, rgba: []const u8, w: int, h: int) -> string
+    write_bytes(dir + "/in.raw", rgba).unwrap()
+    must_run(ffmpeg, ["-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"$w%dx$h%d",
+        "-i", dir + "/in.raw", dir + "/in.png"])
+
+    dir + "/in.png"
+end write_png
+
+@test("ffmpeg, with its own reader of the container, sees the pixels that went in")
+ffmpeg_agrees()
+    val ffmpeg = command("ffmpeg")
+    val dir = make_temp_dir("sysl-libavif").unwrap()
+
+    defer cleared(dir)
+
+    val src = translucent(63, 41)
+
+    write_bytes(dir + "/ours.avif",
+        encode_rgba(src, 63, 41, quality = 95, speed = 9).unwrap().bytes()).unwrap()
+
+    // The colour and the alpha are two streams to it.
+    must_run(ffmpeg, ["-loglevel", "error", "-y", "-i", dir + "/ours.avif",
+        "-map", "0:0", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", dir + "/colour.raw",
+        "-map", "0:1", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", dir + "/alpha.raw"])
+
+    val off = worst(read_bytes(dir + "/colour.raw").unwrap(), three(src))
+
+    assert(off <= 8, f"ffmpeg's colour is $off%d away")
+
+    val alpha = read_bytes(dir + "/alpha.raw").unwrap()
+
+    assert_eq(alpha.len, 63 * 41)
+
+    for i in 0..<alpha.len
+        assert_eq(alpha[i], src[i * 4 + 3], "ffmpeg reads another alpha")
+end ffmpeg_agrees
+
+@test("macOS's own image reader sees the pixels that went in")
+sips_agrees()
+    val sips = command("sips")
+    val ffmpeg = command("ffmpeg")
+    val dir = make_temp_dir("sysl-libavif").unwrap()
+
+    defer cleared(dir)
+
+    val src = smooth(63, 41)
+
+    write_bytes(dir + "/ours.avif",
+        encode_rgba(src, 63, 41, quality = 95, speed = 9).unwrap().bytes()).unwrap()
+
+    must_run(sips, ["-s", "format", "png", dir + "/ours.avif", "--out", dir + "/theirs.png"])
+    must_run(ffmpeg, ["-loglevel", "error", "-y", "-i", dir + "/theirs.png", "-pix_fmt", "rgb24",
+        "-f", "rawvideo", dir + "/theirs.raw"])
+
+    val off = worst(read_bytes(dir + "/theirs.raw").unwrap(), three(src))
+
+    assert(off <= 8, f"macOS's pixels are $off%d away")
+end sips_agrees
+
+@test("avifenc given the same settings writes the same image, and this package reads it")
+avifenc_agrees()
+    val avifenc = command("avifenc")
+    val ffmpeg = command("ffmpeg")
+    val dir = make_temp_dir("sysl-libavif").unwrap()
+
+    defer cleared(dir)
+
+    val src = detail(96, 72)
+    val png = write_png(ffmpeg, dir, src, 96, 72)
+
+    // Each row moves one setting off the last, so a setting that never arrived is a size that differs.
+    for (quality, speed, chroma, yuv) in [(40, 8, Yuv420, "420"), (80, 8, Yuv420, "420"),
+            (80, 6, Yuv420, "420"), (80, 6, Yuv422, "422"), (80, 6, Yuv444, "444"), (80, 6, Yuv400, "400")]
+        must_run(avifenc, ["-q", f"$quality%d", "-s", f"$speed%d", "-y", yuv, "-d", "8", "-j", "1", "-r", "full",
+            "--cicp", "1/13/6", png, dir + "/theirs.avif"])
+
+        val theirs = read_bytes(dir + "/theirs.avif").unwrap()
+        val ours = encode_rgba(src, 96, 72, quality = quality, speed = speed, chroma = chroma).unwrap()
+
+        assert_slice_eq(decode_rgba(ours.bytes()).unwrap().pixels(), decode_rgba(theirs).unwrap().pixels(),
+            f"quality $quality%d, speed $speed%d, $chroma")
+        assert_eq(ours.len(), theirs.len, f"quality $quality%d, speed $speed%d, $chroma")
+end avifenc_agrees
+
+@test("the handles release what they hold: a thousand of them come and go")
+handles_come_and_go()
+    val src = translucent(16, 16)
+
+    for _ in 0..<1000
+        val file = encode_rgba(src, 16, 16, speed = 10).unwrap()
+
+        assert_eq(decode_rgba(file.bytes()).unwrap().len(), 16 * 16 * 4)
+end handles_come_and_go

@@ -1,0 +1,454 @@
+// libavif as C declares it: the decoder, the encoder, the image that passes between them, and the
+// conversion between that image's YUV planes and interleaved RGB.
+//
+// **Nothing is vendored.** libavif is a system library, and `sysl.hocon` asks `pkg-config` where it
+// is.
+//
+// Nothing here is meant to be called by a program. The module above turns these into `Image`,
+// `Encoded`, `Info` and an `Error` with sentences, and it is what checks a slice's length against
+// the shape the library will assume it has.
+//
+// ## Which part of each struct is declared
+//
+// `avifImage`, `avifDecoder` and `avifEncoder` are always allocated by libavif, which reserves the
+// right to add members at the end of each. So each is declared here only as far as the last member
+// this package reads, and **none of the three may be constructed or copied from sysl**: they are
+// reached through the pointer the library answered. `avifRGBImage` is the exception — the caller
+// owns that one — so it is declared whole and its size is asserted too.
+//
+// Every declared offset is asserted against the header below, at compile time. A libavif whose
+// layout differs therefore stops the build of whatever depends on this package.
+
+module sh.sysl.libavif.c
+
+@include("avif/avif.h")
+
+// ## The structs
+
+// `avifRWData`: bytes the library allocated.
+struct RWData
+    data: *u8
+    size: usize
+
+// `avifROData`: bytes somebody else owns.
+struct ROData
+    data: *const u8
+    size: usize
+
+// `avifImage`, up to the transformations. `yuv_format` and `yuv_range` are C enumerations.
+struct Image
+    width: u32
+    height: u32
+    depth: u32
+
+    yuv_format: int
+    yuv_range: int
+    yuv_chroma_sample_position: int
+    yuv_planes: [3]*u8
+    yuv_row_bytes: [3]u32
+    image_owns_yuv_planes: int
+
+    alpha_plane: *u8
+    alpha_row_bytes: u32
+    image_owns_alpha_plane: int
+    alpha_premultiplied: int
+
+    icc: RWData
+
+    color_primaries: u16
+    transfer_characteristics: u16
+    matrix_coefficients: u16
+
+    max_cll: u16
+    max_pall: u16
+
+    // Which of the members below the file carries. A member whose flag is off holds nothing.
+    transform_flags: u32
+
+    pasp: [2]u32
+
+    // `clap`: width, height, horizontal offset and vertical offset, each a numerator and then a
+    // denominator.
+    clap: [8]u32
+
+    // Quarter turns anticlockwise, 0 to 3.
+    irot_angle: u8
+
+    // 0 exchanges top and bottom, 1 exchanges left and right.
+    imir_axis: u8
+end Image
+
+// `avifRGBImage`, whole: interleaved pixels in storage the caller chose.
+struct RGBImage
+    width: u32
+    height: u32
+    depth: u32
+    format: int
+    chroma_upsampling: int
+    chroma_downsampling: int
+    avoid_libyuv: int
+    ignore_alpha: int
+    alpha_premultiplied: int
+    is_float: int
+    max_threads: int
+    pixels: *u8
+    row_bytes: u32
+end RGBImage
+
+// `avifDecoder`, up to the diagnostics.
+struct Decoder
+    codec_choice: int
+    max_threads: int
+    requested_source: int
+    allow_progressive: int
+    allow_incremental: int
+    ignore_exif: int
+    ignore_xmp: int
+    image_size_limit: u32
+    image_dimension_limit: u32
+    image_count_limit: u32
+    strict_flags: u32
+
+    // Owned by the decoder, and filled in from the container by `decoder_parse`.
+    image: *Image
+
+    image_index: int
+    image_count: int
+    progressive_state: int
+
+    // `avifImageTiming`.
+    timing_timescale: u64
+    timing_pts: f64
+    timing_pts_in_timescales: u64
+    timing_duration: f64
+    timing_duration_in_timescales: u64
+
+    timescale: u64
+    duration: f64
+    duration_in_timescales: u64
+    repetition_count: int
+    alpha_present: int
+
+    // `avifIOStats`.
+    color_obu_size: usize
+    alpha_obu_size: usize
+
+    // `avifDiagnostics`: a NUL-terminated sentence, or an empty one.
+    diag: [256]u8
+end Decoder
+
+// `avifEncoder`, up to the diagnostics.
+struct Encoder
+    codec_choice: int
+    max_threads: int
+    speed: int
+    keyframe_interval: int
+    timescale: u64
+    repetition_count: int
+    extra_layer_count: u32
+    quality: int
+    quality_alpha: int
+    min_quantizer: int
+    max_quantizer: int
+    min_quantizer_alpha: int
+    max_quantizer_alpha: int
+    tile_rows_log2: int
+    tile_cols_log2: int
+    auto_tiling: int
+
+    // `avifScalingMode`: two fractions, each a numerator and then a denominator.
+    scaling_mode: [4]i32
+
+    // `avifIOStats`.
+    color_obu_size: usize
+    alpha_obu_size: usize
+
+    // `avifDiagnostics`.
+    diag: [256]u8
+end Encoder
+
+// ## What the library is
+
+extern "avifVersion" version() -> *const u8
+
+// What a result code means, as a NUL-terminated sentence the library owns.
+extern "avifResultToString" result_to_string(result: int) -> *const u8
+
+// ## Decoding
+
+// Whether the bytes begin with a whole file-type box naming AVIF.
+extern "avifPeekCompatibleFileType" peek_compatible_file_type(input: *const ROData) -> int
+
+extern "avifDecoderCreate" decoder_create() -> *Decoder
+
+extern "avifDecoderDestroy" decoder_destroy(decoder: *Decoder)
+
+// Points the decoder at bytes in memory. **They are not copied**, so they must outlive the decoder.
+extern "avifDecoderSetIOMemory" decoder_set_io_memory(decoder: *Decoder, data: *const u8,
+                                                      size: usize) -> int
+
+// Reads the container and fills in everything about `decoder.image` but its planes. No AV1 decoding.
+extern "avifDecoderParse" decoder_parse(decoder: *Decoder) -> int
+
+// Decodes the next frame — on a still image, the image — into `decoder.image`.
+extern "avifDecoderNextImage" decoder_next_image(decoder: *Decoder) -> int
+
+// ## Between planes and pixels
+
+extern "avifImageCreate" image_create(width: u32, height: u32, depth: u32, yuv_format: int) -> *Image
+
+extern "avifImageDestroy" image_destroy(image: *Image)
+
+// Takes the width, height and depth from `image`, and libavif's defaults for the rest. `pixels` is
+// null afterwards.
+extern "avifRGBImageSetDefaults" rgb_image_set_defaults(rgb: *RGBImage, image: *const Image)
+
+// Allocates `pixels` for the shape and format `rgb` holds, and sets `row_bytes`. Released with
+// `rgb_image_free_pixels`.
+extern "avifRGBImageAllocatePixels" rgb_image_allocate_pixels(rgb: *RGBImage) -> int
+
+extern "avifRGBImageFreePixels" rgb_image_free_pixels(rgb: *RGBImage)
+
+// Allocates the planes of `image` and fills them from `rgb`.
+extern "avifImageRGBToYUV" image_rgb_to_yuv(image: *Image, rgb: *const RGBImage) -> int
+
+extern "avifImageYUVToRGB" image_yuv_to_rgb(image: *const Image, rgb: *RGBImage) -> int
+
+// ## Encoding
+
+extern "avifEncoderCreate" encoder_create() -> *Encoder
+
+extern "avifEncoderDestroy" encoder_destroy(encoder: *Encoder)
+
+// Encodes one image into a whole file. `output` must start out empty and is released with
+// `rw_data_free`.
+extern "avifEncoderWrite" encoder_write(encoder: *Encoder, image: *const Image, output: *RWData) -> int
+
+extern "avifRWDataFree" rw_data_free(raw: *RWData)
+
+// ## The numbers, asked for rather than transcribed
+
+c const
+    RESULT_OK:                  int = "AVIF_RESULT_OK"
+    RESULT_INVALID_FTYP:        int = "AVIF_RESULT_INVALID_FTYP"
+    RESULT_NO_CODEC_AVAILABLE:  int = "AVIF_RESULT_NO_CODEC_AVAILABLE"
+    RESULT_TRUNCATED_DATA:      int = "AVIF_RESULT_TRUNCATED_DATA"
+    RESULT_NOT_IMPLEMENTED:     int = "AVIF_RESULT_NOT_IMPLEMENTED"
+    RESULT_OUT_OF_MEMORY:       int = "AVIF_RESULT_OUT_OF_MEMORY"
+
+c const
+    PIXEL_FORMAT_YUV444: int = "AVIF_PIXEL_FORMAT_YUV444"
+    PIXEL_FORMAT_YUV422: int = "AVIF_PIXEL_FORMAT_YUV422"
+    PIXEL_FORMAT_YUV420: int = "AVIF_PIXEL_FORMAT_YUV420"
+    PIXEL_FORMAT_YUV400: int = "AVIF_PIXEL_FORMAT_YUV400"
+
+    RANGE_FULL: int = "AVIF_RANGE_FULL"
+
+    RGB_FORMAT_RGB:  int = "AVIF_RGB_FORMAT_RGB"
+    RGB_FORMAT_RGBA: int = "AVIF_RGB_FORMAT_RGBA"
+
+    COLOR_PRIMARIES_SRGB:          u16 = "AVIF_COLOR_PRIMARIES_SRGB"
+    COLOR_PRIMARIES_UNSPECIFIED:   u16 = "AVIF_COLOR_PRIMARIES_UNSPECIFIED"
+    TRANSFER_CHARACTERISTICS_SRGB: u16 = "AVIF_TRANSFER_CHARACTERISTICS_SRGB"
+    TRANSFER_CHARACTERISTICS_UNSPECIFIED: u16 = "AVIF_TRANSFER_CHARACTERISTICS_UNSPECIFIED"
+    MATRIX_COEFFICIENTS_BT601:     u16 = "AVIF_MATRIX_COEFFICIENTS_BT601"
+
+    TRANSFORM_CLAP: u32 = "AVIF_TRANSFORM_CLAP"
+    TRANSFORM_IROT: u32 = "AVIF_TRANSFORM_IROT"
+    TRANSFORM_IMIR: u32 = "AVIF_TRANSFORM_IMIR"
+
+    DEFAULT_IMAGE_SIZE_LIMIT:      int = "AVIF_DEFAULT_IMAGE_SIZE_LIMIT"
+    DEFAULT_IMAGE_DIMENSION_LIMIT: int = "AVIF_DEFAULT_IMAGE_DIMENSION_LIMIT"
+
+    DIAGNOSTICS_ERROR_BUFFER_SIZE: usize = "AVIF_DIAGNOSTICS_ERROR_BUFFER_SIZE"
+
+// ## The layout, checked
+//
+// The header's own offsets, and the assertion that the structs above agree with every one of them.
+c const
+    RODATA_DATA:                           usize = "offsetof(avifROData, data)"
+    RODATA_SIZE:                           usize = "offsetof(avifROData, size)"
+    SIZEOF_RODATA:                         usize = "sizeof(avifROData)"
+    RWDATA_DATA:                           usize = "offsetof(avifRWData, data)"
+    RWDATA_SIZE:                           usize = "offsetof(avifRWData, size)"
+    SIZEOF_RWDATA:                         usize = "sizeof(avifRWData)"
+    IMAGE_WIDTH:                           usize = "offsetof(avifImage, width)"
+    IMAGE_HEIGHT:                          usize = "offsetof(avifImage, height)"
+    IMAGE_DEPTH:                           usize = "offsetof(avifImage, depth)"
+    IMAGE_YUV_FORMAT:                      usize = "offsetof(avifImage, yuvFormat)"
+    IMAGE_YUV_RANGE:                       usize = "offsetof(avifImage, yuvRange)"
+    IMAGE_YUV_CHROMA_SAMPLE_POSITION:      usize = "offsetof(avifImage, yuvChromaSamplePosition)"
+    IMAGE_YUV_PLANES:                      usize = "offsetof(avifImage, yuvPlanes)"
+    IMAGE_YUV_ROW_BYTES:                   usize = "offsetof(avifImage, yuvRowBytes)"
+    IMAGE_IMAGE_OWNS_YUV_PLANES:           usize = "offsetof(avifImage, imageOwnsYUVPlanes)"
+    IMAGE_ALPHA_PLANE:                     usize = "offsetof(avifImage, alphaPlane)"
+    IMAGE_ALPHA_ROW_BYTES:                 usize = "offsetof(avifImage, alphaRowBytes)"
+    IMAGE_IMAGE_OWNS_ALPHA_PLANE:          usize = "offsetof(avifImage, imageOwnsAlphaPlane)"
+    IMAGE_ALPHA_PREMULTIPLIED:             usize = "offsetof(avifImage, alphaPremultiplied)"
+    IMAGE_ICC:                             usize = "offsetof(avifImage, icc)"
+    IMAGE_COLOR_PRIMARIES:                 usize = "offsetof(avifImage, colorPrimaries)"
+    IMAGE_TRANSFER_CHARACTERISTICS:        usize = "offsetof(avifImage, transferCharacteristics)"
+    IMAGE_MATRIX_COEFFICIENTS:             usize = "offsetof(avifImage, matrixCoefficients)"
+    IMAGE_MAX_CLL:                         usize = "offsetof(avifImage, clli.maxCLL)"
+    IMAGE_MAX_PALL:                        usize = "offsetof(avifImage, clli.maxPALL)"
+    IMAGE_TRANSFORM_FLAGS:                 usize = "offsetof(avifImage, transformFlags)"
+    IMAGE_PASP:                            usize = "offsetof(avifImage, pasp)"
+    IMAGE_CLAP:                            usize = "offsetof(avifImage, clap)"
+    IMAGE_IROT_ANGLE:                      usize = "offsetof(avifImage, irot.angle)"
+    IMAGE_IMIR_AXIS:                       usize = "offsetof(avifImage, imir.axis)"
+    RGBIMAGE_WIDTH:                        usize = "offsetof(avifRGBImage, width)"
+    RGBIMAGE_HEIGHT:                       usize = "offsetof(avifRGBImage, height)"
+    RGBIMAGE_DEPTH:                        usize = "offsetof(avifRGBImage, depth)"
+    RGBIMAGE_FORMAT:                       usize = "offsetof(avifRGBImage, format)"
+    RGBIMAGE_CHROMA_UPSAMPLING:            usize = "offsetof(avifRGBImage, chromaUpsampling)"
+    RGBIMAGE_CHROMA_DOWNSAMPLING:          usize = "offsetof(avifRGBImage, chromaDownsampling)"
+    RGBIMAGE_AVOID_LIBYUV:                 usize = "offsetof(avifRGBImage, avoidLibYUV)"
+    RGBIMAGE_IGNORE_ALPHA:                 usize = "offsetof(avifRGBImage, ignoreAlpha)"
+    RGBIMAGE_ALPHA_PREMULTIPLIED:          usize = "offsetof(avifRGBImage, alphaPremultiplied)"
+    RGBIMAGE_IS_FLOAT:                     usize = "offsetof(avifRGBImage, isFloat)"
+    RGBIMAGE_MAX_THREADS:                  usize = "offsetof(avifRGBImage, maxThreads)"
+    RGBIMAGE_PIXELS:                       usize = "offsetof(avifRGBImage, pixels)"
+    RGBIMAGE_ROW_BYTES:                    usize = "offsetof(avifRGBImage, rowBytes)"
+    SIZEOF_RGBIMAGE:                       usize = "sizeof(avifRGBImage)"
+    DECODER_CODEC_CHOICE:                  usize = "offsetof(avifDecoder, codecChoice)"
+    DECODER_MAX_THREADS:                   usize = "offsetof(avifDecoder, maxThreads)"
+    DECODER_REQUESTED_SOURCE:              usize = "offsetof(avifDecoder, requestedSource)"
+    DECODER_ALLOW_PROGRESSIVE:             usize = "offsetof(avifDecoder, allowProgressive)"
+    DECODER_ALLOW_INCREMENTAL:             usize = "offsetof(avifDecoder, allowIncremental)"
+    DECODER_IGNORE_EXIF:                   usize = "offsetof(avifDecoder, ignoreExif)"
+    DECODER_IGNORE_XMP:                    usize = "offsetof(avifDecoder, ignoreXMP)"
+    DECODER_IMAGE_SIZE_LIMIT:              usize = "offsetof(avifDecoder, imageSizeLimit)"
+    DECODER_IMAGE_DIMENSION_LIMIT:         usize = "offsetof(avifDecoder, imageDimensionLimit)"
+    DECODER_IMAGE_COUNT_LIMIT:             usize = "offsetof(avifDecoder, imageCountLimit)"
+    DECODER_STRICT_FLAGS:                  usize = "offsetof(avifDecoder, strictFlags)"
+    DECODER_IMAGE:                         usize = "offsetof(avifDecoder, image)"
+    DECODER_IMAGE_INDEX:                   usize = "offsetof(avifDecoder, imageIndex)"
+    DECODER_IMAGE_COUNT:                   usize = "offsetof(avifDecoder, imageCount)"
+    DECODER_PROGRESSIVE_STATE:             usize = "offsetof(avifDecoder, progressiveState)"
+    DECODER_TIMING_TIMESCALE:              usize = "offsetof(avifDecoder, imageTiming.timescale)"
+    DECODER_TIMING_PTS:                    usize = "offsetof(avifDecoder, imageTiming.pts)"
+    DECODER_TIMING_PTS_IN_TIMESCALES:      usize = "offsetof(avifDecoder, imageTiming.ptsInTimescales)"
+    DECODER_TIMING_DURATION:               usize = "offsetof(avifDecoder, imageTiming.duration)"
+    DECODER_TIMING_DURATION_IN_TIMESCALES: usize = "offsetof(avifDecoder, imageTiming.durationInTimescales)"
+    DECODER_TIMESCALE:                     usize = "offsetof(avifDecoder, timescale)"
+    DECODER_DURATION:                      usize = "offsetof(avifDecoder, duration)"
+    DECODER_DURATION_IN_TIMESCALES:        usize = "offsetof(avifDecoder, durationInTimescales)"
+    DECODER_REPETITION_COUNT:              usize = "offsetof(avifDecoder, repetitionCount)"
+    DECODER_ALPHA_PRESENT:                 usize = "offsetof(avifDecoder, alphaPresent)"
+    DECODER_COLOR_OBU_SIZE:                usize = "offsetof(avifDecoder, ioStats.colorOBUSize)"
+    DECODER_ALPHA_OBU_SIZE:                usize = "offsetof(avifDecoder, ioStats.alphaOBUSize)"
+    DECODER_DIAG:                          usize = "offsetof(avifDecoder, diag)"
+    ENCODER_CODEC_CHOICE:                  usize = "offsetof(avifEncoder, codecChoice)"
+    ENCODER_MAX_THREADS:                   usize = "offsetof(avifEncoder, maxThreads)"
+    ENCODER_SPEED:                         usize = "offsetof(avifEncoder, speed)"
+    ENCODER_KEYFRAME_INTERVAL:             usize = "offsetof(avifEncoder, keyframeInterval)"
+    ENCODER_TIMESCALE:                     usize = "offsetof(avifEncoder, timescale)"
+    ENCODER_REPETITION_COUNT:              usize = "offsetof(avifEncoder, repetitionCount)"
+    ENCODER_EXTRA_LAYER_COUNT:             usize = "offsetof(avifEncoder, extraLayerCount)"
+    ENCODER_QUALITY:                       usize = "offsetof(avifEncoder, quality)"
+    ENCODER_QUALITY_ALPHA:                 usize = "offsetof(avifEncoder, qualityAlpha)"
+    ENCODER_MIN_QUANTIZER:                 usize = "offsetof(avifEncoder, minQuantizer)"
+    ENCODER_MAX_QUANTIZER:                 usize = "offsetof(avifEncoder, maxQuantizer)"
+    ENCODER_MIN_QUANTIZER_ALPHA:           usize = "offsetof(avifEncoder, minQuantizerAlpha)"
+    ENCODER_MAX_QUANTIZER_ALPHA:           usize = "offsetof(avifEncoder, maxQuantizerAlpha)"
+    ENCODER_TILE_ROWS_LOG2:                usize = "offsetof(avifEncoder, tileRowsLog2)"
+    ENCODER_TILE_COLS_LOG2:                usize = "offsetof(avifEncoder, tileColsLog2)"
+    ENCODER_AUTO_TILING:                   usize = "offsetof(avifEncoder, autoTiling)"
+    ENCODER_SCALING_MODE:                  usize = "offsetof(avifEncoder, scalingMode)"
+    ENCODER_COLOR_OBU_SIZE:                usize = "offsetof(avifEncoder, ioStats.colorOBUSize)"
+    ENCODER_ALPHA_OBU_SIZE:                usize = "offsetof(avifEncoder, ioStats.alphaOBUSize)"
+    ENCODER_DIAG:                          usize = "offsetof(avifEncoder, diag)"
+
+@assert(offsetof(ROData, data) == RODATA_DATA, "avifROData.data is not where this package expects it")
+@assert(offsetof(ROData, size) == RODATA_SIZE, "avifROData.size is not where this package expects it")
+@assert(sizeof(ROData) == SIZEOF_RODATA, "avifROData is not the size this package expects")
+@assert(offsetof(RWData, data) == RWDATA_DATA, "avifRWData.data is not where this package expects it")
+@assert(offsetof(RWData, size) == RWDATA_SIZE, "avifRWData.size is not where this package expects it")
+@assert(sizeof(RWData) == SIZEOF_RWDATA, "avifRWData is not the size this package expects")
+@assert(offsetof(Image, width) == IMAGE_WIDTH, "avifImage.width is not where this package expects it")
+@assert(offsetof(Image, height) == IMAGE_HEIGHT, "avifImage.height is not where this package expects it")
+@assert(offsetof(Image, depth) == IMAGE_DEPTH, "avifImage.depth is not where this package expects it")
+@assert(offsetof(Image, yuv_format) == IMAGE_YUV_FORMAT, "avifImage.yuvFormat is not where this package expects it")
+@assert(offsetof(Image, yuv_range) == IMAGE_YUV_RANGE, "avifImage.yuvRange is not where this package expects it")
+@assert(offsetof(Image, yuv_chroma_sample_position) == IMAGE_YUV_CHROMA_SAMPLE_POSITION, "avifImage.yuvChromaSamplePosition is not where this package expects it")
+@assert(offsetof(Image, yuv_planes) == IMAGE_YUV_PLANES, "avifImage.yuvPlanes is not where this package expects it")
+@assert(offsetof(Image, yuv_row_bytes) == IMAGE_YUV_ROW_BYTES, "avifImage.yuvRowBytes is not where this package expects it")
+@assert(offsetof(Image, image_owns_yuv_planes) == IMAGE_IMAGE_OWNS_YUV_PLANES, "avifImage.imageOwnsYUVPlanes is not where this package expects it")
+@assert(offsetof(Image, alpha_plane) == IMAGE_ALPHA_PLANE, "avifImage.alphaPlane is not where this package expects it")
+@assert(offsetof(Image, alpha_row_bytes) == IMAGE_ALPHA_ROW_BYTES, "avifImage.alphaRowBytes is not where this package expects it")
+@assert(offsetof(Image, image_owns_alpha_plane) == IMAGE_IMAGE_OWNS_ALPHA_PLANE, "avifImage.imageOwnsAlphaPlane is not where this package expects it")
+@assert(offsetof(Image, alpha_premultiplied) == IMAGE_ALPHA_PREMULTIPLIED, "avifImage.alphaPremultiplied is not where this package expects it")
+@assert(offsetof(Image, icc) == IMAGE_ICC, "avifImage.icc is not where this package expects it")
+@assert(offsetof(Image, color_primaries) == IMAGE_COLOR_PRIMARIES, "avifImage.colorPrimaries is not where this package expects it")
+@assert(offsetof(Image, transfer_characteristics) == IMAGE_TRANSFER_CHARACTERISTICS, "avifImage.transferCharacteristics is not where this package expects it")
+@assert(offsetof(Image, matrix_coefficients) == IMAGE_MATRIX_COEFFICIENTS, "avifImage.matrixCoefficients is not where this package expects it")
+@assert(offsetof(Image, max_cll) == IMAGE_MAX_CLL, "avifImage.clli.maxCLL is not where this package expects it")
+@assert(offsetof(Image, max_pall) == IMAGE_MAX_PALL, "avifImage.clli.maxPALL is not where this package expects it")
+@assert(offsetof(Image, transform_flags) == IMAGE_TRANSFORM_FLAGS, "avifImage.transformFlags is not where this package expects it")
+@assert(offsetof(Image, pasp) == IMAGE_PASP, "avifImage.pasp is not where this package expects it")
+@assert(offsetof(Image, clap) == IMAGE_CLAP, "avifImage.clap is not where this package expects it")
+@assert(offsetof(Image, irot_angle) == IMAGE_IROT_ANGLE, "avifImage.irot.angle is not where this package expects it")
+@assert(offsetof(Image, imir_axis) == IMAGE_IMIR_AXIS, "avifImage.imir.axis is not where this package expects it")
+@assert(offsetof(RGBImage, width) == RGBIMAGE_WIDTH, "avifRGBImage.width is not where this package expects it")
+@assert(offsetof(RGBImage, height) == RGBIMAGE_HEIGHT, "avifRGBImage.height is not where this package expects it")
+@assert(offsetof(RGBImage, depth) == RGBIMAGE_DEPTH, "avifRGBImage.depth is not where this package expects it")
+@assert(offsetof(RGBImage, format) == RGBIMAGE_FORMAT, "avifRGBImage.format is not where this package expects it")
+@assert(offsetof(RGBImage, chroma_upsampling) == RGBIMAGE_CHROMA_UPSAMPLING, "avifRGBImage.chromaUpsampling is not where this package expects it")
+@assert(offsetof(RGBImage, chroma_downsampling) == RGBIMAGE_CHROMA_DOWNSAMPLING, "avifRGBImage.chromaDownsampling is not where this package expects it")
+@assert(offsetof(RGBImage, avoid_libyuv) == RGBIMAGE_AVOID_LIBYUV, "avifRGBImage.avoidLibYUV is not where this package expects it")
+@assert(offsetof(RGBImage, ignore_alpha) == RGBIMAGE_IGNORE_ALPHA, "avifRGBImage.ignoreAlpha is not where this package expects it")
+@assert(offsetof(RGBImage, alpha_premultiplied) == RGBIMAGE_ALPHA_PREMULTIPLIED, "avifRGBImage.alphaPremultiplied is not where this package expects it")
+@assert(offsetof(RGBImage, is_float) == RGBIMAGE_IS_FLOAT, "avifRGBImage.isFloat is not where this package expects it")
+@assert(offsetof(RGBImage, max_threads) == RGBIMAGE_MAX_THREADS, "avifRGBImage.maxThreads is not where this package expects it")
+@assert(offsetof(RGBImage, pixels) == RGBIMAGE_PIXELS, "avifRGBImage.pixels is not where this package expects it")
+@assert(offsetof(RGBImage, row_bytes) == RGBIMAGE_ROW_BYTES, "avifRGBImage.rowBytes is not where this package expects it")
+@assert(sizeof(RGBImage) == SIZEOF_RGBIMAGE, "avifRGBImage is not the size this package expects")
+@assert(offsetof(Decoder, codec_choice) == DECODER_CODEC_CHOICE, "avifDecoder.codecChoice is not where this package expects it")
+@assert(offsetof(Decoder, max_threads) == DECODER_MAX_THREADS, "avifDecoder.maxThreads is not where this package expects it")
+@assert(offsetof(Decoder, requested_source) == DECODER_REQUESTED_SOURCE, "avifDecoder.requestedSource is not where this package expects it")
+@assert(offsetof(Decoder, allow_progressive) == DECODER_ALLOW_PROGRESSIVE, "avifDecoder.allowProgressive is not where this package expects it")
+@assert(offsetof(Decoder, allow_incremental) == DECODER_ALLOW_INCREMENTAL, "avifDecoder.allowIncremental is not where this package expects it")
+@assert(offsetof(Decoder, ignore_exif) == DECODER_IGNORE_EXIF, "avifDecoder.ignoreExif is not where this package expects it")
+@assert(offsetof(Decoder, ignore_xmp) == DECODER_IGNORE_XMP, "avifDecoder.ignoreXMP is not where this package expects it")
+@assert(offsetof(Decoder, image_size_limit) == DECODER_IMAGE_SIZE_LIMIT, "avifDecoder.imageSizeLimit is not where this package expects it")
+@assert(offsetof(Decoder, image_dimension_limit) == DECODER_IMAGE_DIMENSION_LIMIT, "avifDecoder.imageDimensionLimit is not where this package expects it")
+@assert(offsetof(Decoder, image_count_limit) == DECODER_IMAGE_COUNT_LIMIT, "avifDecoder.imageCountLimit is not where this package expects it")
+@assert(offsetof(Decoder, strict_flags) == DECODER_STRICT_FLAGS, "avifDecoder.strictFlags is not where this package expects it")
+@assert(offsetof(Decoder, image) == DECODER_IMAGE, "avifDecoder.image is not where this package expects it")
+@assert(offsetof(Decoder, image_index) == DECODER_IMAGE_INDEX, "avifDecoder.imageIndex is not where this package expects it")
+@assert(offsetof(Decoder, image_count) == DECODER_IMAGE_COUNT, "avifDecoder.imageCount is not where this package expects it")
+@assert(offsetof(Decoder, progressive_state) == DECODER_PROGRESSIVE_STATE, "avifDecoder.progressiveState is not where this package expects it")
+@assert(offsetof(Decoder, timing_timescale) == DECODER_TIMING_TIMESCALE, "avifDecoder.imageTiming.timescale is not where this package expects it")
+@assert(offsetof(Decoder, timing_pts) == DECODER_TIMING_PTS, "avifDecoder.imageTiming.pts is not where this package expects it")
+@assert(offsetof(Decoder, timing_pts_in_timescales) == DECODER_TIMING_PTS_IN_TIMESCALES, "avifDecoder.imageTiming.ptsInTimescales is not where this package expects it")
+@assert(offsetof(Decoder, timing_duration) == DECODER_TIMING_DURATION, "avifDecoder.imageTiming.duration is not where this package expects it")
+@assert(offsetof(Decoder, timing_duration_in_timescales) == DECODER_TIMING_DURATION_IN_TIMESCALES, "avifDecoder.imageTiming.durationInTimescales is not where this package expects it")
+@assert(offsetof(Decoder, timescale) == DECODER_TIMESCALE, "avifDecoder.timescale is not where this package expects it")
+@assert(offsetof(Decoder, duration) == DECODER_DURATION, "avifDecoder.duration is not where this package expects it")
+@assert(offsetof(Decoder, duration_in_timescales) == DECODER_DURATION_IN_TIMESCALES, "avifDecoder.durationInTimescales is not where this package expects it")
+@assert(offsetof(Decoder, repetition_count) == DECODER_REPETITION_COUNT, "avifDecoder.repetitionCount is not where this package expects it")
+@assert(offsetof(Decoder, alpha_present) == DECODER_ALPHA_PRESENT, "avifDecoder.alphaPresent is not where this package expects it")
+@assert(offsetof(Decoder, color_obu_size) == DECODER_COLOR_OBU_SIZE, "avifDecoder.ioStats.colorOBUSize is not where this package expects it")
+@assert(offsetof(Decoder, alpha_obu_size) == DECODER_ALPHA_OBU_SIZE, "avifDecoder.ioStats.alphaOBUSize is not where this package expects it")
+@assert(offsetof(Decoder, diag) == DECODER_DIAG, "avifDecoder.diag is not where this package expects it")
+@assert(offsetof(Encoder, codec_choice) == ENCODER_CODEC_CHOICE, "avifEncoder.codecChoice is not where this package expects it")
+@assert(offsetof(Encoder, max_threads) == ENCODER_MAX_THREADS, "avifEncoder.maxThreads is not where this package expects it")
+@assert(offsetof(Encoder, speed) == ENCODER_SPEED, "avifEncoder.speed is not where this package expects it")
+@assert(offsetof(Encoder, keyframe_interval) == ENCODER_KEYFRAME_INTERVAL, "avifEncoder.keyframeInterval is not where this package expects it")
+@assert(offsetof(Encoder, timescale) == ENCODER_TIMESCALE, "avifEncoder.timescale is not where this package expects it")
+@assert(offsetof(Encoder, repetition_count) == ENCODER_REPETITION_COUNT, "avifEncoder.repetitionCount is not where this package expects it")
+@assert(offsetof(Encoder, extra_layer_count) == ENCODER_EXTRA_LAYER_COUNT, "avifEncoder.extraLayerCount is not where this package expects it")
+@assert(offsetof(Encoder, quality) == ENCODER_QUALITY, "avifEncoder.quality is not where this package expects it")
+@assert(offsetof(Encoder, quality_alpha) == ENCODER_QUALITY_ALPHA, "avifEncoder.qualityAlpha is not where this package expects it")
+@assert(offsetof(Encoder, min_quantizer) == ENCODER_MIN_QUANTIZER, "avifEncoder.minQuantizer is not where this package expects it")
+@assert(offsetof(Encoder, max_quantizer) == ENCODER_MAX_QUANTIZER, "avifEncoder.maxQuantizer is not where this package expects it")
+@assert(offsetof(Encoder, min_quantizer_alpha) == ENCODER_MIN_QUANTIZER_ALPHA, "avifEncoder.minQuantizerAlpha is not where this package expects it")
+@assert(offsetof(Encoder, max_quantizer_alpha) == ENCODER_MAX_QUANTIZER_ALPHA, "avifEncoder.maxQuantizerAlpha is not where this package expects it")
+@assert(offsetof(Encoder, tile_rows_log2) == ENCODER_TILE_ROWS_LOG2, "avifEncoder.tileRowsLog2 is not where this package expects it")
+@assert(offsetof(Encoder, tile_cols_log2) == ENCODER_TILE_COLS_LOG2, "avifEncoder.tileColsLog2 is not where this package expects it")
+@assert(offsetof(Encoder, auto_tiling) == ENCODER_AUTO_TILING, "avifEncoder.autoTiling is not where this package expects it")
+@assert(offsetof(Encoder, scaling_mode) == ENCODER_SCALING_MODE, "avifEncoder.scalingMode is not where this package expects it")
+@assert(offsetof(Encoder, color_obu_size) == ENCODER_COLOR_OBU_SIZE, "avifEncoder.ioStats.colorOBUSize is not where this package expects it")
+@assert(offsetof(Encoder, alpha_obu_size) == ENCODER_ALPHA_OBU_SIZE, "avifEncoder.ioStats.alphaOBUSize is not where this package expects it")
+@assert(offsetof(Encoder, diag) == ENCODER_DIAG, "avifEncoder.diag is not where this package expects it")
+@assert(sizeof([256]u8) == DIAGNOSTICS_ERROR_BUFFER_SIZE, "avifDiagnostics is not the size this package expects")

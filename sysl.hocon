@@ -1,0 +1,45 @@
+// AVIF for sysl — decoding and encoding, over the installed libavif.
+//
+// This is the block a consumer writes to reach this package:
+//
+//     dependencies {
+//       libavif { git = "github.com/sysl-lang/libavif", version = "0.1.0" }
+//     }
+//
+// The coordinate is identity rather than a URL, so it carries no `https://`, and the version is the
+// tag `v0.1.0` on this repository.
+//
+// **libavif 1.0 or later has to be installed, and so do its headers.** Nothing is vendored: libavif
+// is the container and the colour conversion, and the AV1 codecs behind it (libaom, dav1d, rav1e,
+// SVT-AV1) are separate libraries that a platform's package already chose and wired together.
+//
+//     brew install libavif          # macOS — the formula a consumer's own formula must depend_on
+//     sudo apt install libavif-dev  # Debian 13 / Ubuntu 24.04 or later
+//     sudo pacman -S libavif        # Arch
+//
+// **The build needs no flags**, because libavif installs `libavif.pc` beside itself and the
+// `pkg_config` requirement below asks the machine where it is. A libavif older than 1.0 lays its
+// structs out differently, and the build stops at an assertion rather than running against it.
+
+package {
+  name    = "libavif"
+  version = "0.1.0"
+
+  // The compiler this was written against and the only one it is known to build with. Lower it when
+  // somebody builds this with an older one — a floor is meant to be a fact rather than a guess.
+  sysl = "0.22.0"
+}
+
+// **`heap`, and libavif is the one allocating.** A decoder, an encoder, the YUV planes between them
+// and the finished file are all the library's own storage, and it has no allocator hook.
+//
+// **No `posix`**: nothing here opens a file, reads a clock or touches a socket. The suite reaches
+// `sysl.process` and `sysl.fs` to cross-check against other AVIF readers, which costs a consumer
+// nothing — a `@tests` file's needs are not the package's.
+requires {
+  heap = true
+
+  pkg_config {
+    libavif = "libavif 1.0 or later — `brew install libavif` on macOS, Debian's libavif-dev, Arch's libavif"
+  }
+}
