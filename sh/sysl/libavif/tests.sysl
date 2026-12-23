@@ -1388,7 +1388,7 @@ private write_png(ffmpeg: string, dir: string, rgba: []const u8, w: int, h: int)
     dir + "/in.png"
 end write_png
 
-@test("ffmpeg, with its own reader of the container, sees the pixels that went in")
+@test("ffmpeg, with its own reader of the container, sees the colour that went in")
 ffmpeg_agrees()
     val ffmpeg = command("ffmpeg")
     val dir = make_temp_dir("sysl-libavif").unwrap()
@@ -1400,14 +1400,35 @@ ffmpeg_agrees()
     write_bytes(dir + "/ours.avif",
         encode_rgba(src, 63, 41, quality = 95, speed = 9).unwrap().bytes()).unwrap()
 
-    // The colour and the alpha are two streams to it.
+    // The colour is the first stream to it.
     must_run(ffmpeg, ["-loglevel", "error", "-y", "-i", dir + "/ours.avif",
-        "-map", "0:0", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", dir + "/colour.raw",
-        "-map", "0:1", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", dir + "/alpha.raw"])
+        "-map", "0:0", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", dir + "/colour.raw"])
 
     val off = worst(read_bytes(dir + "/colour.raw").unwrap(), three(src))
 
     assert(off <= 8, f"ffmpeg's colour is $off%d away")
+end ffmpeg_agrees
+
+@test("ffmpeg sees the alpha that went in")
+ffmpeg_agrees_on_the_alpha()
+    val ffmpeg = command("ffmpeg")
+    val banner = capture(ffmpeg, ["-version"]).unwrap().text
+
+    // Before 7.0 it reads only an AVIF's main image, and the alpha is another one.
+    for old in ["ffmpeg version 5.", "ffmpeg version 6."]
+        if banner.contains(old) then skip("ffmpeg reads the alpha of an AVIF only from 7.0")
+
+    val dir = make_temp_dir("sysl-libavif").unwrap()
+
+    defer cleared(dir)
+
+    val src = translucent(63, 41)
+
+    write_bytes(dir + "/ours.avif", encode_rgba(src, 63, 41, speed = 9).unwrap().bytes()).unwrap()
+
+    // The alpha is the second stream to it.
+    must_run(ffmpeg, ["-loglevel", "error", "-y", "-i", dir + "/ours.avif",
+        "-map", "0:1", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", dir + "/alpha.raw"])
 
     val alpha = read_bytes(dir + "/alpha.raw").unwrap()
 
@@ -1415,7 +1436,7 @@ ffmpeg_agrees()
 
     for i in 0..<alpha.len
         assert_eq(alpha[i], src[i * 4 + 3], "ffmpeg reads another alpha")
-end ffmpeg_agrees
+end ffmpeg_agrees_on_the_alpha
 
 @test("macOS's own image reader sees the pixels that went in")
 sips_agrees()
@@ -1487,7 +1508,9 @@ private askings() -> Buf[Craft]
     out
 end askings
 
-@test("avifdec shows the same picture that transformed answers, for every kind of request")
+// avifdec is part of libavif, and carries out the requests from 1.4 on. An older one writes the stored
+// pixels, which are then what it is held against.
+@test("avifdec writes the picture that transformed answers, or the stored one before 1.4, for every request")
 avifdec_agrees_on_the_picture()
     val avifdec = command("avifdec")
     val ffmpeg = command("ffmpeg")
@@ -1501,9 +1524,11 @@ avifdec_agrees_on_the_picture()
         write_bytes(dir + "/ours.avif", file.view()).unwrap()
         must_run(avifdec, ["-d", "8", dir + "/ours.avif", dir + "/theirs.png"])
 
-        val ours = decode_rgb(file.view()).unwrap().transformed().unwrap()
+        val stored = decode_rgb(file.view()).unwrap()
+        val shown = stored.transformed().unwrap()
+        val ours = if libavif() >= 10400 then shown.pixels() else stored.pixels()
 
-        assert_slice_eq(from_png(ffmpeg, dir, dir + "/theirs.png"), ours.pixels(),
+        assert_slice_eq(from_png(ffmpeg, dir, dir + "/theirs.png"), ours,
             f"flags ${how.flags}%d, angle ${how.angle}%d, axis ${how.axis}%d")
 end avifdec_agrees_on_the_picture
 

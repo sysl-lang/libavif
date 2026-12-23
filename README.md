@@ -200,7 +200,7 @@ sysl test .
 SYSL_EXTRA_CFLAGS="-fsanitize=address -g" sysl test .
 ```
 
-53 tests, no network. Beyond round trips, they cut a file at every length, damage every byte of one
+54 tests, no network. Beyond round trips, they cut a file at every length, damage every byte of one
 three ways, and rewrite the dimensions a container claims. Every image and ICC profile in them is made by
 the tests themselves, so there are no fixture files from anywhere else.
 
@@ -212,7 +212,8 @@ pixels and the same number of bytes at six combinations of settings.
 **The crop, the rotation and the mirroring are checked against `avifdec` and ImageMagick**, in twenty-four
 combinations. ImageMagick reads through libheif, a second implementation, and also extracts the ICC
 profile. `ffprobe` reads back the colour codes. All of these are skipped where the programs are not
-installed.
+installed. Two of the programs do less in older versions: `ffmpeg` reads an AVIF's alpha from 7.0, and
+`avifdec` applies a crop, a rotation or a mirroring from 1.4, so before that it is held to the stored pixels.
 
 Each check was seen to fail by breaking what it checks. One thing no test sees is whether `threads` is
 used; measured by hand, a noisy 2048 × 2048 image took 2.8 s on one thread and 0.7 s on eight.
